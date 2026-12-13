@@ -151,8 +151,15 @@ async def tavily_search(
     max_results: int = 3,
     topic: str = "general",
     days: int | None = None,
+    time_range: str | None = None,
 ) -> dict[str, Any]:
-    """One Tavily search. Direct connection, 5 s timeout."""
+    """
+    One Tavily search. Direct connection, 5 s timeout.
+
+    `days` (news topic) and `time_range` ('day'/'week'/...) are the two freshness
+    knobs Tavily documents; both are only sent when set, so a search still works
+    if the upstream ignores them.
+    """
     key = os.getenv("TAVILY_API_KEY", "").strip()
     if not key:
         return {"ok": False, "error": "no_tavily_key"}
@@ -167,6 +174,8 @@ async def tavily_search(
     }
     if days:
         payload["days"] = days
+    if time_range:
+        payload["time_range"] = time_range
     started = time.perf_counter()
     try:
         async with _client(_tool_timeout()) as client:
