@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import time
 from datetime import date, datetime, timedelta
 from typing import Any
@@ -42,20 +43,20 @@ BRIEF_SYSTEM_PROMPT = (
     "Write a short markdown brief. HARD RULES:\n"
     "1. The FIRST line must be exactly the `HEADER` line supplied in the input, "
     "verbatim (it starts with 'Remy'). Do not write any other title.\n"
-    "2. Then use exactly these section labels, each on its own line, and skip a section "
-    "only if its data says 'unavailable': '🌤 Weather:', '📍 Nearby:', '📰 Your topics:', "
-    "'🧠 Used from memory:'.\n"
+    "2. Then write ONLY these three sections, each label on its own line, skipping a "
+    "section whose data says 'unavailable': '🌤 Weather:', '📍 Nearby:', "
+    "'📰 Your topics:'. Do NOT write a memory section - the code appends it.\n"
     "3. Weather: one or two lines. Name the best window to be outside and what to watch "
     "out for (rain hours, heat, UV, wind).\n"
-    "4. Nearby and topics: 2-3 bullets each. FORMAT EACH BULLET AS "
-    "'- <title from the data>' + a markdown link whose URL is copied EXACTLY from the "
-    "SAME data line. Never mix one item's title with another item's URL. If a line has "
-    "no URL, use the title without a link.\n"
+    "4. Nearby and topics: 2 bullets each (3 max). EVERY bullet MUST end with a "
+    "markdown link, like '- Short title ([source](https://...))'. The URL is copied "
+    "EXACTLY from the SAME data line as the title. Keep titles under 10 words. Never "
+    "mix one item's title with another item's URL. A bullet without a link is a bug.\n"
     "5. Never invent facts, links, prices, times or place names. Only use what is in the "
     "data. Do not add an event that is not in NEARBY RESULTS.\n"
     "6. No medical, mental-health, or veterinary advice. If symptoms come up, say to "
     "contact a vet or doctor.\n"
-    "7. Max 140 words, no preamble, no closing offer, no badge line (added by the code).\n"
+    "7. Max 110 words. No preamble, no closing offer, no badge line (added by the code).\n"
     "8. Answer in the user's language."
 )
 
@@ -315,12 +316,16 @@ def _host(url: str) -> str:
 def help_text() -> str:
     return (
         "Remy · what I can do\n"
-        "Ask for a brief: \"I'm in Singapore with my corgi Mochi — what should we "
-        "watch out for today?\" I fetch live weather, nearby events and news on your "
-        "topics, then write a short brief.\n"
-        "Soon: memory. Tell me things like \"remember that I'm allergic to pollen\" "
-        "and I'll fold them into future briefs.\n"
-        "Give me a city and I'll start; no city yet and I'll ask for one."
+        "• Brief: \"I'm in Singapore with my corgi Mochi — what should we watch out "
+        "for today?\" I fetch live weather, nearby events and news on your topics, then "
+        "write a short brief.\n"
+        "• Remember: \"remember that I'm allergic to pollen\" or \"Amy's birthday is "
+        "20 Dec\". Say \"what do you remember about me\" to see the list.\n"
+        "• Forget: \"forget 2\" (by number) or \"forget everything\".\n"
+        "• Pets: tell me about your dog or cat and I'll ask once before saving vaccine "
+        "or deworming dates, then remind you when they're due.\n"
+        "I never store your agent address, and I don't give medical, mental-health or "
+        "vet advice — for symptoms, please see a vet or doctor."
     )
 
 
@@ -332,12 +337,106 @@ def _city_prompt() -> str:
     )
 
 
-def _remember_pending() -> str:
+def _memory_off_note() -> str:
     return (
-        "Remy · memory isn't switched on in this build yet.\n"
+        "Remy · memory isn't available in this run.\n"
         "I can still do a full brief: give me your city and I'll fetch live weather, "
         "events and news right now."
     )
+
+
+def render_recall(store: Any, uid: str, *, today: date | None = None) -> str:
+    """'what do you remember about me' - numbered facts + how to delete."""
+    from memory import describe_fact
+
+    today = today or date.today()
+    facts = store.all_facts(uid)
+    if not facts:
+        return (
+            "Remy · nothing stored about you yet.\n"
+            "Tell me things like \"remember that I'm allergic to pollen\" or \"I live in "
+            "Singapore\", and I'll keep them for your next brief."
+        )
+    lines = [f"Remy · here's what I remember ({len(facts)} item(s)):"]
+    for fact in facts:
+        lines.append(f"{fact['n']}) {describe_fact(fact)}")
+    lines.append("")
+    lines.append("Say `forget <number>` to remove one, or `forget everything` to clear all.")
+    pets = store.get_pets(uid)
+    active = [p for p in pets if p.get("state") == "active"]
+    if active:
+        names = ", ".join(p["name"] for p in active)
+        lines.append(f"Pets on file: {names}.")
+    return "\n".join(lines)
+
+
+def render_forget(store: Any, uid: str, target: str) -> str:
+    status, count = store.forget(uid, target)
+    if status == "everything":
+        return (
+            "Remy · done — I cleared everything I had on you"
+            + (f" ({count} fact(s) deleted)" if count else "")
+            + ". My next brief won't use any past context."
+        )
+    if status == "numbered":
+        return "Remy · deleted that item. Say `what do you remember about me` to see the rest."
+    if status == "matched":
+        return f"Remy · deleted {count} matching item(s)."
+    if status == "ambiguous":
+        return (
+            f"Remy · {count} items match that, so I didn't delete anything. "
+            "Say `what do you remember about me` and use `forget <number>` instead."
+        )
+    if count == 0 and target.strip().lower() in {"everything", "all", "*"}:
+        return "Remy · there was nothing stored, so nothing to forget."
+    if re.search(r"\d", target):
+        return (
+            "Remy · that number isn't in the list. Say `what do you remember about me` "
+            "to see the current numbering."
+        )
+    return (
+        "Remy · I couldn't match that to anything I stored, so nothing was deleted. "
+        "Say `what do you remember about me` to see the list."
+    )
+
+
+def render_remember(store: Any, uid: str, user_text: str, *, today: date | None = None) -> str:
+    """
+    Rule-based write so `remember ...` works even before the LLM extractor runs:
+    catch explicit allergy/interest/city statements and confirm them.
+    """
+    today = today or date.today()
+    written: list[str] = []
+    text = user_text.strip()
+    body = re.sub(
+        r"^\s*(please\s+)?(remember (that|this)?|note that|make a note[:,]?|fyi|btw)[:,]?\s*",
+        "", text, flags=re.IGNORECASE,
+    ).strip() or text
+
+    allergy = re.search(
+        r"\b(?:allergic to|allergy to|can'?t eat)\s+([A-Za-z0-9\-']{2,30})", body, re.IGNORECASE
+    )
+    if allergy:
+        subject = allergy.group(1).strip(" .!").lower()
+        if subject and store.upsert_fact(uid, kind="allergy_health", subject=subject,
+                                        value=f"allergic to {subject}", source_len=len(text)):
+            written.append(f"allergy: {subject}")
+
+    city = extract_city(body)
+    if city:
+        if store.upsert_fact(uid, kind="home_city", subject="home_city",
+                             value=city, source_len=len(text)):
+            written.append(f"home city: {city}")
+
+    if not written:
+        return (
+            "Remy · noted — I'll save what I can from that in the background.\n"
+            "Say `what do you remember about me` any time to review or delete it. "
+            "Nothing health-related is stored unless you state it directly."
+        )
+    lines = ["Remy · saved:"] + [f"• {w}" for w in written]
+    lines.append("Say `what do you remember about me` to review, or `forget everything` to clear it.")
+    return "\n".join(lines)
 
 
 async def handle_brief(
@@ -408,7 +507,9 @@ async def handle_brief(
 
     memory_for_template = memory_lines or []
     if llm.get("ok"):
-        body = _repair_header(llm["text"], city_name, today)
+        body = _drop_partial_tail(llm["text"], llm.get("truncated"))
+        body = _restore_links(body, data)
+        body = _repair_header(body, city_name, today)
         if pet_line:
             body = _append_pet_line(body, pet_line)
         if memory_for_template and "🧠" not in body:
@@ -450,6 +551,56 @@ async def handle_brief(
     }
 
 
+def _drop_partial_tail(body: str, truncated: Any) -> str:
+    """If the model hit max_tokens mid-sentence, drop the incomplete last line."""
+    if not truncated:
+        return body
+    lines = (body or "").rstrip().split("\n")
+    if not lines:
+        return body
+    last = lines[-1].strip()
+    # A cut-off bullet usually ends inside a markdown link or without punctuation.
+    if last and (last.count("(") > last.count(")") or last.count("[") > last.count("]")):
+        lines.pop()
+    return "\n".join(lines)
+
+
+def _restore_links(body: str, data: dict[str, Any]) -> str:
+    """
+    Code-side safety net: every Nearby/Topics bullet must carry a link from the
+    supplied data. If the model dropped one, pair the bullet with the best
+    matching result by title overlap (never invent a URL).
+    """
+    pool: list[tuple[str, str]] = []
+    for key in ("nearby", "topics"):
+        block = data.get(key) or {}
+        if block.get("ok"):
+            for item in block.get("items") or []:
+                pool.append(((item.get("title") or "").lower(), item.get("url") or ""))
+    if not pool:
+        return body
+
+    out = []
+    for line in (body or "").split("\n"):
+        stripped = line.strip()
+        if stripped.startswith("- ") and "](" not in stripped:
+            bare = stripped[2:].strip().lower()
+            best_url, best_score = "", 0.0
+            for title, url in pool:
+                if not url:
+                    continue
+                words = {w for w in re.split(r"\W+", title) if len(w) > 3}
+                if not words:
+                    continue
+                score = sum(1 for w in words if w in bare) / len(words)
+                if score > best_score:
+                    best_score, best_url = score, url
+            if best_url and best_score >= 0.34:
+                line = f"{line.rstrip()} ([{_host(best_url)}]({best_url}))"
+        out.append(line)
+    return "\n".join(out)
+
+
 def _repair_header(body: str, city: str, today: date) -> str:
     """Guarantee rule #3: first line starts with 'Remy'."""
     text = (body or "").strip()
@@ -481,53 +632,215 @@ async def run_pipeline(
     sender: str = "local-tester",
     memory: Any = None,
     today: date | None = None,
+    background: Any = None,
 ) -> dict[str, Any]:
     """
-    Route one message. `memory` is a MemoryStore or None (Step 1 has none).
+    Route one message. `memory` is a MemoryStore (or None to run stateless).
+    `background` collects tasks that must run AFTER the reply is sent (memory
+    extraction), so they never count against the SLA.
 
     Returns {reply, intent, llm, elapsed_ms, ...}. The reply always starts with
     'Remy' and always carries a badge, even on the error path.
     """
+    from intent import find_pet_names, is_affirmative, is_decline, mentions_pet
+    from memory import describe_fact
+
     started = time.perf_counter()
+    today = today or date.today()
     text = (user_text or "").strip()
     if not text:
         return {"reply": "", "intent": "", "llm": None, "elapsed_ms": 0}
 
     intent = classify_intent(text)
-    LOGGER.info("intent=%s chars=%d", intent, len(text))
+    LOGGER.info("intent=%s chars=%d memory=%s", intent, len(text), memory is not None)
 
+    def _done(reply: str, llm: Any = None, **extra: Any) -> dict[str, Any]:
+        out = {
+            "reply": reply,
+            "intent": intent,
+            "llm": llm,
+            "elapsed_ms": int((time.perf_counter() - started) * 1000),
+        }
+        out.update(extra)
+        return out
+
+    store = memory
+    uid = store.uid_for(sender) if store is not None else ""
+
+    # --- non-brief intents (no external calls) -------------------------
     if intent == INTENT_HELP:
-        return {
-            "reply": help_text(),
-            "intent": intent,
-            "llm": None,
-            "elapsed_ms": int((time.perf_counter() - started) * 1000),
-        }
-    if intent in (INTENT_RECALL, INTENT_REMEMBER, INTENT_FORGET):
-        # Step 1: memory is not wired yet; never leave the user with silence.
-        return {
-            "reply": _remember_pending(),
-            "intent": intent,
-            "llm": None,
-            "elapsed_ms": int((time.perf_counter() - started) * 1000),
-        }
+        return _done(help_text())
+    if intent == INTENT_RECALL:
+        return _done(render_recall(store, uid, today=today) if store else _memory_off_note())
+    if intent == INTENT_FORGET:
+        if not store:
+            return _done(_memory_off_note())
+        target = _forget_target(text)
+        return _done(render_forget(store, uid, target))
+    if intent == INTENT_REMEMBER:
+        if not store:
+            return _done(_memory_off_note())
+        reply = render_remember(store, uid, text, today=today)
+        if background is not None:
+            background.append((store, uid, text, reply))
+        return _done(reply)
+
+    # --- pet opt-in bookkeeping ---------------------------------------
+    pet_names = find_pet_names(text)
+    ask_pet = ""
+    if store:
+        try:
+            ask_pet = _handle_pet_state(store, uid, text, pet_names)
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.warning("pet state error: %s", type(exc).__name__)
+
+    if ask_pet.endswith("__SKIP_BRIEF__"):
+        # The user was answering our pet question; acknowledge and stay short.
+        reply = ask_pet.replace("__SKIP_BRIEF__", "").strip()
+        if background is not None and store:
+            background.append((store, uid, text, reply))
+        return _done(reply)
+
+    # --- brief --------------------------------------------------------
+    memory_facts: list[str] = []
+    memory_lines: list[str] = []
+    pet_line = ""
+    pet_known = False
+    city_hint = ""
+    if store:
+        try:
+            recalled = store.recall_for_prompt(uid, today=today)
+            memory_facts = [f"{f['kind']}: {f['value']}" for f in recalled]
+            memory_lines = [describe_fact(f) for f in recalled]
+            home = next((f for f in recalled if f["kind"] == "home_city"), None)
+            city_hint = home["value"] if home else ""
+            pets = [p for p in store.get_pets(uid) if p.get("state") == "active"]
+            pet_known = bool(pets)
+            pet_line = _pet_brief_line(store, pets, today)
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.warning("memory recall error: %s", type(exc).__name__)
 
     try:
-        result = await handle_brief(text, today=today)
+        result = await handle_brief(
+            text,
+            city_hint=city_hint,
+            memory_facts=memory_facts,
+            memory_lines=memory_lines,
+            pet_line=pet_line,
+            pet_known=pet_known,
+            pet_names=pet_names,
+            today=today,
+        )
     except Exception as exc:  # noqa: BLE001 - last line of defence
         LOGGER.error("pipeline error: %s", type(exc).__name__)
-        elapsed_ms = int((time.perf_counter() - started) * 1000)
-        return {
-            "reply": (
-                "Remy · something broke on my side before I could build the brief.\n"
-                "Send it again in a moment; if it keeps failing, try naming your city "
-                "in the message (e.g. \"I'm in Singapore, what's today like?\")."
-                + format_badge({"ok": False, "model": "error"})
-            ),
-            "intent": intent,
-            "llm": None,
-            "elapsed_ms": elapsed_ms,
-        }
+        return _done(
+            "Remy · something broke on my side before I could build the brief.\n"
+            "Send it again in a moment; if it keeps failing, try naming your city "
+            "in the message (e.g. \"I'm in Singapore, what's today like?\")."
+            + format_badge({"ok": False, "model": "error"})
+        )
+
+    reply = result.get("reply", "")
+    if ask_pet:
+        reply = reply.rstrip() + "\n\n" + ask_pet.replace("__SKIP_BRIEF__", "").strip()
+        result["pet_ask"] = True
+    result["reply"] = reply
+    if store and result.get("city") and not result.get("degraded"):
+        # A city the user gave in passing becomes their home city for next time.
+        try:
+            store.upsert_fact(uid, kind="home_city", subject="home_city",
+                              value=result["city"], source_len=len(text))
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.warning("home_city save failed: %s", type(exc).__name__)
+
+    if background is not None and store:
+        background.append((store, uid, text, reply))
 
     result["intent"] = intent
+    result["memory_lines"] = memory_lines
+    result["elapsed_ms"] = int((time.perf_counter() - started) * 1000)
     return result
+
+
+_FORGET_PREFIX = re.compile(
+    r"^\s*(?:please\s+)?(?:forget|delete)\s+(?:that\s+|about\s+)?", re.IGNORECASE
+)
+
+
+def _forget_target(text: str) -> str:
+    """'forget 2' -> '2', 'forget everything' -> 'everything', 'forget my allergy' -> 'my allergy'."""
+    cleaned = _FORGET_PREFIX.sub("", text.strip()).strip(" .!?")
+    return cleaned or text.strip()
+
+
+def _handle_pet_state(store: Any, uid: str, text: str, pet_names: list[str]) -> str:
+    """
+    Pet opt-in (design §4.5): only create a pet record after the user agrees.
+    Returns a line to append to this reply, or a full short reply ending with
+    __SKIP_BRIEF__ when the turn is just an answer to our question.
+    """
+    from intent import is_affirmative, is_decline, mentions_pet
+
+    pets = store.get_pets(uid)
+    pending = [p for p in pets if p.get("state") == "pending"]
+    declined = [p for p in pets if p.get("state") == "declined"]
+    active = [p for p in pets if p.get("state") == "active"]
+
+    # 1. Answering our pending question?
+    if pending and not pet_names:
+        target = pending[0]
+        if is_affirmative(text):
+            store.set_pet_state(uid, target["name"], "active")
+            return (
+                f"Remy · saved {target['name']} to your pets.\n"
+                f"Tell me dates like \"{target['name']}'s deworming was 1 Nov, every 90 days\" "
+                "and I'll remind you when they're due.\n__SKIP_BRIEF__"
+            )
+        if is_decline(text):
+            store.set_pet_state(uid, target["name"], "declined")
+            return (
+                f"Remy · no problem, I won't ask about {target['name']} again.\n"
+                "Anything else I can brief you on?\n__SKIP_BRIEF__"
+            )
+
+    # 2. New pet mentioned, not on file, not previously declined.
+    if pet_names:
+        on_file = {p["name"].lower() for p in pets}
+        new = [n for n in pet_names if n.lower() not in on_file]
+        if not new and active:
+            return ""
+        for name in new:
+            store.add_pet(uid, name=name, species="", state="pending")
+        if new:
+            name = new[0]
+            return (
+                f"Want me to remember {name}'s vaccine and deworming dates? "
+                f"I'll remind you when they're due."
+            )
+
+    # 3. User brought a declined pet back up: re-open the question.
+    if declined and pet_names and mentions_pet(text):
+        lowered = {n.lower() for n in pet_names}
+        for pet in declined:
+            if pet["name"].lower() in lowered:
+                store.set_pet_state(uid, pet["name"], "pending")
+                return (
+                    f"Want me to remember {pet['name']}'s vaccine and deworming dates? "
+                    "I'll remind you when they're due."
+                )
+    return ""
+
+
+def _pet_brief_line(store: Any, pets: list[dict[str, Any]], today: date) -> str:
+    """Pet section content: due-soon items computed in code (no LLM)."""
+    if not pets:
+        return ""
+    parts = []
+    for pet in pets:
+        due = store.pet_events_due(pet["id"], within_days=7, today=today)
+        for item in due:
+            days = item["days"]
+            when = "today" if days == 0 else ("tomorrow" if days == 1 else f"in {days} days")
+            parts.append(f"{pet['name']}: {item['type']} due {when}")
+    return "; ".join(parts)
+

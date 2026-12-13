@@ -16,7 +16,7 @@ import asyncio
 import logging
 import os
 import time
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Awaitable, Callable, Sequence
 from uuid import uuid4
 
@@ -30,6 +30,32 @@ except ImportError:
 import pipeline
 from fetch_users_ping import track_shipmas_user
 from llm_client import format_badge, resolve_llm_config
+
+_MEMORY = None
+_MEMORY_INIT_FAILED = False
+
+
+def get_memory():
+    """Lazily open the SQLite store. Returns None if memory cannot be opened."""
+    global _MEMORY, _MEMORY_INIT_FAILED
+    if _MEMORY is not None or _MEMORY_INIT_FAILED:
+        return _MEMORY
+    try:
+        from memory import MemoryStore
+
+        _MEMORY = MemoryStore()
+        LOGGER.info("memory store ready at %s", _MEMORY.db_path)
+    except Exception as exc:  # noqa: BLE001 - agent must still serve briefs
+        _MEMORY_INIT_FAILED = True
+        LOGGER.error("memory unavailable: %s", type(exc).__name__)
+    return _MEMORY
+
+
+def reset_memory() -> None:
+    """Test hook: drop the cached store so the next call re-opens from disk."""
+    global _MEMORY, _MEMORY_INIT_FAILED
+    _MEMORY = None
+    _MEMORY_INIT_FAILED = False
 
 logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(name)s: %(message)s")
 # httpx logs every outbound URL at INFO; keep logs to lengths/timings only (rule #8).
@@ -130,6 +156,14 @@ async def _safe_after_reply(coro: Awaitable[None]) -> None:
         LOGGER.warning("background task failed: %s", type(exc).__name__)
 
 
+async def _run_extraction(queue: list) -> None:
+    """One background extraction pass per queued turn. Never blocks the reply."""
+    from extract import extract_and_store
+
+    for store, uid, user_text, reply in queue:
+        await extract_and_store(store, uid, user_text, reply)
+
+
 async def handle_user_query(
     user_text: str,
     *,
@@ -138,6 +172,8 @@ async def handle_user_query(
     worker: Callable[[str], Awaitable[dict]] | None = None,
     track_usage: bool = True,
     memory: object | None = None,
+    run_background: bool = False,
+    today: "date | None" = None,
 ) -> str:
     """Core async handler: SLA guard, telemetry, Remy header, badge."""
     clean_text = (user_text or "").strip()
@@ -149,28 +185,47 @@ async def handle_user_query(
 
     deadline = _float_env("AGENT_SLA_SECONDS", 15.0) if sla_seconds is None else sla_seconds
     started = time.perf_counter()
+    store = memory if memory is not None else get_memory()
+    background: list = []
+    reply: str
 
     try:
         if worker is not None:
             result = await asyncio.wait_for(worker(clean_text), timeout=deadline)
         else:
             result = await asyncio.wait_for(
-                pipeline.run_pipeline(clean_text, sender=sender, memory=memory),
+                pipeline.run_pipeline(
+                    clean_text,
+                    sender=sender,
+                    memory=store,
+                    today=today,
+                    background=background,
+                ),
                 timeout=deadline,
             )
-        reply = str(result.get("reply", "")).strip()
-        if not reply:
+        text = str(result.get("reply", "")).strip()
+        if not text:
             raise RuntimeError("empty_reply")
-        return ensure_remy_header(reply)
+        reply = ensure_remy_header(text)
     except asyncio.TimeoutError:
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         LOGGER.warning("SLA timeout after %d ms (deadline=%.1fs, %d chars)",
                        elapsed_ms, deadline, len(clean_text))
-        return build_sla_fallback(elapsed_ms=elapsed_ms, reason="timeout")
+        reply = build_sla_fallback(elapsed_ms=elapsed_ms, reason="timeout")
+        background = []  # nothing to extract from a fallback reply
     except Exception as exc:  # noqa: BLE001
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         LOGGER.error("pipeline failed after %d ms: %s", elapsed_ms, type(exc).__name__)
-        return build_sla_fallback(elapsed_ms=elapsed_ms, reason="error")
+        reply = build_sla_fallback(elapsed_ms=elapsed_ms, reason="error")
+        background = []
+
+    # The reply string is final at this point; extraction only ever runs after it.
+    if background:
+        if run_background:
+            await _run_extraction(background)
+        else:
+            asyncio.get_running_loop().create_task(_run_extraction(background))
+    return reply
 
 
 def create_uagent():
@@ -227,11 +282,14 @@ def create_uagent():
         track_shipmas_user(sender)
         ctx.logger.info("Handling inbound text (%d chars)", len(user_text))
 
-        # 4. Pipeline under the hard <15s SLA guard.
+        # 4. Pipeline under the hard <15s SLA guard. Any memory extraction this
+        #    turn triggers is launched after the reply is sent, not before.
+        memory = get_memory()
         reply_text = await handle_user_query(
             user_text,
             sender=sender,
             track_usage=False,  # Already tracked above.
+            memory=memory,
         )
 
         await ctx.send(
@@ -242,6 +300,7 @@ def create_uagent():
                 content=[TextContent(type="text", text=reply_text)],
             ),
         )
+        ctx.logger.info("reply sent (%d chars)", len(reply_text))
 
     @chat_proto.on_message(ChatAcknowledgement)
     async def on_ack(ctx: Context, sender: str, msg: ChatAcknowledgement):
