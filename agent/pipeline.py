@@ -23,6 +23,13 @@ import time
 from datetime import date, datetime, timedelta
 from typing import Any
 
+from freshness import (
+    NEARBY_FRESH_DAYS,
+    NEARBY_TIME_RANGE,
+    TOPIC_FRESH_DAYS,
+    TOPIC_TIME_RANGE,
+    filter_fresh,
+)
 from intent import (
     INTENT_BRIEF,
     INTENT_FORGET,
@@ -44,8 +51,10 @@ BRIEF_SYSTEM_PROMPT = (
     "1. The FIRST line must be exactly the `HEADER` line supplied in the input, "
     "verbatim (it starts with 'Remy'). Do not write any other title.\n"
     "2. Then write ONLY these three sections, each label on its own line, skipping a "
-    "section whose data says 'unavailable': '🌤 Weather:', '📍 Nearby:', "
-    "'📰 Your topics:'. Do NOT write a memory section - the code appends it.\n"
+    "section whose data says 'unavailable' or 'none current': '🌤 Weather:', "
+    "'📍 Nearby:', and the topics label given as `TOPICS SECTION LABEL` (copy it "
+    "verbatim; it is either '📰 Your topics:' or '📰 Today in <City>:'). Do NOT write a "
+    "memory section - the code appends it.\n"
     "3. Weather: one or two lines. Name the best window to be outside and what to watch "
     "out for (rain hours, heat, UV, wind).\n"
     "4. Nearby and topics: 2 bullets each (3 max). EVERY bullet MUST end with a "
@@ -54,10 +63,19 @@ BRIEF_SYSTEM_PROMPT = (
     "mix one item's title with another item's URL. A bullet without a link is a bug.\n"
     "5. Never invent facts, links, prices, times or place names. Only use what is in the "
     "data. Do not add an event that is not in NEARBY RESULTS.\n"
-    "6. No medical, mental-health, or veterinary advice. If symptoms come up, say to "
+    "6. FRESHNESS: today's date is given above. Drop any item whose title, snippet or "
+    "url is clearly dated in the past (an earlier month or year, 'last year', a past "
+    "edition). Never present an old event as upcoming. If a section has no current item "
+    "left, write exactly one short line saying so (e.g. 'Nothing current nearby this "
+    "week.') instead of listing old items.\n"
+    "7. If the label is '📰 Today in <City>:', the user has no saved topics: pick light, "
+    "useful local items (transport, weather alerts, events, notable openings) and skip "
+    "crime and disease counts. End that section with the one-line invitation supplied "
+    "in the input.\n"
+    "8. No medical, mental-health, or veterinary advice. If symptoms come up, say to "
     "contact a vet or doctor.\n"
-    "7. Max 110 words. No preamble, no closing offer, no badge line (added by the code).\n"
-    "8. Answer in the user's language."
+    "9. Max 120 words. No preamble, no closing offer, no badge line (added by the code).\n"
+    "10. Answer in the user's language."
 )
 
 EXTRACT_SYSTEM_PROMPT = (
@@ -94,24 +112,92 @@ def _max_tokens() -> int:
 # --------------------------------------------------------------------------
 # Data collection
 # --------------------------------------------------------------------------
-async def _collect(city_query: str, topics: list[str], pet_known: bool, pet_names: list[str]) -> dict[str, Any]:
+def topics_label(topic_mode: str, city: str) -> str:
+    """'📰 Your topics:' only with saved interests; otherwise '📰 Today in <City>:'."""
+    if topic_mode == "topics":
+        return "📰 Your topics:"
+    return f"📰 Today in {city}:"
+
+
+TOPICS_INVITE = (
+    "Tell me the topics you follow (e.g. \"I follow F1 and AI startups\") and I'll "
+    "tailor this section for you."
+)
+TOPICS_EMPTY_LOCAL = "Nothing current from your city in the last week."
+TOPICS_EMPTY_TOPICS = "Nothing fresh on those topics in the last week."
+
+
+async def _collect(
+    city_query: str,
+    topics: list[str],
+    pet_known: bool,
+    pet_names: list[str],
+    *,
+    today: date | None = None,
+) -> dict[str, Any]:
     """Parallel tool fan-out. Every branch degrades to a dict, never raises."""
+    today = today or date.today()
     place = await geocode_city(city_query)
     weather_task = fetch_weather(place)
 
-    nearby_query = f"events and things to do in {city_query} this week"
+    # Hark's v1 feedback #1: name the current month + year in the query so the
+    # search engine cannot hand back a May or July festival in December, and ask
+    # Tavily for the last ~2 weeks only. _filter_fresh then drops anything whose
+    # title/snippet/url is still clearly dated in the past.
+    month_year = today.strftime("%B %Y")
+    nearby_query = f"events and things to do in {city_query} {month_year} this week"
     if pet_known or pet_names:
         nearby_query += " pet-friendly"
-    nearby_task = tavily_search(nearby_query, max_results=4, topic="general")
+    nearby_task = tavily_search(
+        nearby_query,
+        max_results=6,
+        topic="general",
+        days=NEARBY_FRESH_DAYS,
+        time_range=NEARBY_TIME_RANGE,
+    )
 
     if topics:
         topic_query = " OR ".join(t.strip() for t in topics[:2] if t.strip())
-        topic_query = f"{topic_query} news this week"
+        topic_query = f"{topic_query} news {month_year}"
+        topic_mode = "topics"
     else:
-        topic_query = f"{city_query} local news this week"
-    topics_task = tavily_search(topic_query, max_results=3, topic="news", days=7)
+        # No saved interests: ask for light, useful local items (transport, weather
+        # alerts, notable openings, things to do) instead of whatever is alarming,
+        # and label the section "Today in <City>:" rather than a fake "Your topics:".
+        # A DISTINCT, concrete query from the nearby one: Tavily returns the same
+        # hits for near-identical queries, so both sections would show one list.
+        topic_query = (
+            f"{city_query} MRT bus service changes, road closures and new shop "
+            f"openings {month_year}"
+        )
+        topic_mode = "local"
+    topics_task = tavily_search(
+        topic_query,
+        max_results=6,
+        # `topic=general` + `time_range`: the news index returns near-duplicates of
+        # the nearby search for this kind of query (verified live on Singapore).
+        topic="general" if topic_mode == "local" else "news",
+        days=TOPIC_FRESH_DAYS,
+        time_range=TOPIC_TIME_RANGE,
+    )
 
-    weather, nearby, topic_res = await asyncio.gather(weather_task, nearby_task, topics_task)
+    weather, nearby_raw, topic_raw = await asyncio.gather(
+        weather_task, nearby_task, topics_task
+    )
+    nearby = filter_fresh(
+        nearby_raw, today=today, max_age_days=NEARBY_FRESH_DAYS, limit=4
+    )
+    topic_res = filter_fresh(
+        topic_raw,
+        today=today,
+        max_age_days=TOPIC_FRESH_DAYS,
+        limit=4 if topic_mode == "local" else 3,
+    )
+    # Never show the same link under both Nearby and Topics.
+    seen_urls = {i.get("url") for i in nearby.get("items") or []}
+    topic_res["items"] = [
+        i for i in topic_res.get("items") or [] if i.get("url") not in seen_urls
+    ]
     return {
         "place": place,
         "weather": weather,
@@ -119,6 +205,8 @@ async def _collect(city_query: str, topics: list[str], pet_known: bool, pet_name
         "topics": topic_res,
         "nearby_query": nearby_query,
         "topic_query": topic_query,
+        "topic_mode": topic_mode,
+        "month_year": month_year,
     }
 
 
@@ -195,6 +283,7 @@ def build_brief_user_prompt(
     weather = data.get("weather") or {}
     nearby = data.get("nearby") or {}
     topics = data.get("topics") or {}
+    topic_mode = data.get("topic_mode") or ("topics" if topics.get("items") else "local")
 
     city_label = place.get("name") or city
     country = (place.get("country") or "").strip()
@@ -202,11 +291,28 @@ def build_brief_user_prompt(
     if country and country.lower() != city_label.lower():
         where = f"{city_label}, {country}"
     header = f"Remy · Daily brief for {where}, {today.strftime('%a %d %b')}"
+    label = topics_label(topic_mode, city_label)
 
     parts = [
         f"HEADER (copy this line verbatim as line 1): {header}",
-        f"Local date: {today.strftime('%a %d %b %Y')}",
+        f"Local date: {today.strftime('%a %d %b %Y')} (today)",
         f"City: {where}",
+        f"TOPICS SECTION LABEL (copy verbatim): {label}",
+    ]
+    if topic_mode == "local":
+        parts.append(
+            "The user has NO saved topics. This section is local news for today, not "
+            "their interests. Prefer light, useful items: transport/MRT disruptions, "
+            "weather alerts, festivals and events, notable new openings. Skip crime, "
+            "disease/outbreak counts, politics and anything alarming unless it changes "
+            "their plans today. After the bullets, add one short line inviting them to "
+            f"say which topics they follow: {TOPICS_INVITE}"
+        )
+    else:
+        parts.append(
+            "These are the user's saved topics. Keep bullets on those topics only."
+        )
+    parts += [
         "",
         "USER MESSAGE:",
         user_text[:800],
@@ -219,20 +325,33 @@ def build_brief_user_prompt(
         parts += ["HOURLY FORECAST: unavailable", ""]
 
     if nearby.get("ok") and nearby.get("items"):
-        parts.append("NEARBY RESULTS:")
+        parts.append(
+            f"NEARBY RESULTS (searched for {data.get('month_year') or today.strftime('%B %Y')}; "
+            "any item clearly dated before today is stale - drop it):"
+        )
         for item in nearby["items"]:
             parts.append(f"- {item['title']} | {item['url']} | {item['snippet']}")
         parts.append("")
     else:
-        parts += ["NEARBY RESULTS: unavailable", ""]
+        parts += [
+            "NEARBY RESULTS: none current (no results clearly dated before today) - "
+            "say in one short line that nothing current came up, do not list old events.",
+            "",
+        ]
 
     if topics.get("ok") and topics.get("items"):
-        parts.append("TOPIC RESULTS:")
+        parts.append(
+            "TOPIC RESULTS (any item clearly dated before today is stale - drop it):"
+        )
         for item in topics["items"]:
             parts.append(f"- {item['title']} | {item['url']} | {item['snippet']}")
         parts.append("")
     else:
-        parts += ["TOPIC RESULTS: unavailable", ""]
+        parts += [
+            "TOPIC RESULTS: none current (no results clearly dated before today) - "
+            "say so in one short line, do not list old items.",
+            "",
+        ]
 
     return "\n".join(parts).strip()
 
@@ -283,16 +402,26 @@ def build_template_brief(
         lines.append("📍 Nearby:")
         for item in nearby["items"][:3]:
             lines.append(f"   • {_short(item['title'])} — [{_host(item['url'])}]({item['url']})")
+    elif nearby.get("ok"):
+        lines.append("📍 Nearby: nothing current nearby this week.")
     else:
         lines.append("📍 Nearby: search unavailable right now.")
 
     topics = data.get("topics") or {}
+    topic_mode = data.get("topic_mode") or ("topics" if topics.get("items") else "local")
+    label = topics_label(topic_mode, city)
     if topics.get("ok") and topics.get("items"):
-        lines.append("📰 Your topics:")
-        for item in topics["items"][:3]:
+        lines.append(label)
+        for item in topics["items"][:3 if topic_mode == "topics" else 4]:
             lines.append(f"   • {_short(item['title'])} — [{_host(item['url'])}]({item['url']})")
+    elif topics.get("ok"):
+        empty = TOPICS_EMPTY_TOPICS if topic_mode == "topics" else TOPICS_EMPTY_LOCAL
+        lines.append(f"{label} {empty}")
     else:
-        lines.append("📰 Your topics: search unavailable right now.")
+        lines.append(f"{label} search unavailable right now.")
+    if topic_mode == "local":
+        # Hark's feedback #2: no saved interests -> say so and invite topics.
+        lines.append(f"   _{TOPICS_INVITE}_")
 
     if pet_line:
         lines.append(f"🐾 Pet: {pet_line}")
@@ -471,7 +600,7 @@ async def handle_brief(
 
     topics = [f.split(":", 1)[1].strip() if ":" in f and f.startswith("interest") else f
               for f in memory_facts if f.startswith("interest")]
-    data = await _collect(city_query, topics, pet_known, pet_names)
+    data = await _collect(city_query, topics, pet_known, pet_names, today=today)
     place = data.get("place") or {}
     city_name = place.get("name") or city_query
 
@@ -509,6 +638,8 @@ async def handle_brief(
     if llm.get("ok"):
         body = _drop_partial_tail(llm["text"], llm.get("truncated"))
         body = _restore_links(body, data)
+        body = _force_topics_label(body, data)
+        body = _ensure_topics_invite(body, data)
         body = _repair_header(body, city_name, today)
         if pet_line:
             body = _append_pet_line(body, pet_line)
@@ -570,6 +701,10 @@ def _restore_links(body: str, data: dict[str, Any]) -> str:
     Code-side safety net: every Nearby/Topics bullet must carry a link from the
     supplied data. If the model dropped one, pair the bullet with the best
     matching result by title overlap (never invent a URL).
+
+    Freshness guard (Hark's feedback #1): a bullet that matches no result at all -
+    typically an old event the model remembered from training - is dropped rather
+    than shown unlinked.
     """
     pool: list[tuple[str, str]] = []
     for key in ("nearby", "topics"):
@@ -577,13 +712,14 @@ def _restore_links(body: str, data: dict[str, Any]) -> str:
         if block.get("ok"):
             for item in block.get("items") or []:
                 pool.append(((item.get("title") or "").lower(), item.get("url") or ""))
-    if not pool:
-        return body
 
     out = []
     for line in (body or "").split("\n"):
         stripped = line.strip()
         if stripped.startswith("- ") and "](" not in stripped:
+            if not pool:
+                out.append(line)
+                continue
             bare = stripped[2:].strip().lower()
             best_url, best_score = "", 0.0
             for title, url in pool:
@@ -597,8 +733,49 @@ def _restore_links(body: str, data: dict[str, Any]) -> str:
                     best_score, best_url = score, url
             if best_url and best_score >= 0.34:
                 line = f"{line.rstrip()} ([{_host(best_url)}]({best_url}))"
+            else:
+                LOGGER.info("dropped unsourced bullet (%d chars)", len(stripped))
+                continue
         out.append(line)
     return "\n".join(out)
+
+
+def _force_topics_label(body: str, data: dict[str, Any]) -> str:
+    """
+    Hark's feedback #2: '📰 Your topics:' may only appear when interests exist.
+    Whatever label the model wrote, the code puts the correct one on that line.
+    """
+    topics = data.get("topics") or {}
+    topic_mode = data.get("topic_mode") or ("topics" if topics.get("items") else "local")
+    if topic_mode == "topics":
+        return body
+    place = data.get("place") or {}
+    city = place.get("name") or ""
+    label = topics_label(topic_mode, city)
+    out = []
+    for line in (body or "").split("\n"):
+        stripped = line.strip()
+        if "📰" in stripped and not stripped.startswith(("- ", "•")):
+            out.append(label)
+            continue
+        out.append(line)
+    return "\n".join(out)
+
+
+def _ensure_topics_invite(body: str, data: dict[str, Any]) -> str:
+    """
+    Hark's feedback #2: with no saved interests the section must invite the user
+    to name their topics. The prompt asks for it; this makes it guaranteed.
+    """
+    topics = data.get("topics") or {}
+    topic_mode = data.get("topic_mode") or ("topics" if topics.get("items") else "local")
+    if topic_mode != "local" or not topics.get("ok"):
+        return body
+    text = body or ""
+    lowered = text.lower()
+    if "topics you follow" in lowered or "topics to follow" in lowered:
+        return text
+    return text.rstrip() + f"\n_{TOPICS_INVITE}_"
 
 
 def _repair_header(body: str, city: str, today: date) -> str:
