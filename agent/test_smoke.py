@@ -400,6 +400,21 @@ class MemoryTests(RemyTestBase):
         values = [f["value"] for f in self.store.all_facts(uid) if f["kind"] == "home_city"]
         self.assertEqual(values, ["Tokyo"])
 
+    def test_plural_and_singular_subject_do_not_duplicate(self) -> None:
+        # Rule writer says "peanuts", the LLM extractor says "peanut": one fact.
+        uid = self.store.uid_for(SENDER)
+        self.store.upsert_fact(uid, kind="allergy_health", subject="peanuts",
+                               value="allergic to peanuts")
+        self.store.upsert_fact(uid, kind="allergy_health", subject="peanut",
+                               value="allergic to peanuts")
+        allergies = [f for f in self.store.all_facts(uid) if f["kind"] == "allergy_health"]
+        self.assertEqual(len(allergies), 1)
+        self.assertEqual(memory._norm_subject("peanuts"), memory._norm_subject("peanut"))
+        # Plural folding is conservative: real endings are left intact.
+        self.assertEqual(memory._norm_subject("allergies"), "allergy")
+        for word in ("status", "analysis", "class"):
+            self.assertEqual(memory._norm_subject(word), word)
+
     def test_extraction_drops_invalid_json_and_bad_kinds(self) -> None:
         self.assertEqual(memory.parse_extraction("not json"), {"upsert": [], "delete": []})
         parsed = memory.parse_extraction(

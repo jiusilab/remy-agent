@@ -520,7 +520,28 @@ def _utcnow() -> str:
 
 
 def _norm_subject(subject: str) -> str:
-    return re.sub(r"\s+", " ", (subject or "").strip().lower())[:60]
+    """Lowercase, collapse whitespace, and singularize simple plurals.
+
+    The rule-based writer and the LLM extractor disagree on plurality
+    ("peanuts" vs "peanut"), which would otherwise store the same fact twice
+    because the unique index keys on (uid, kind, subject). Folding simple
+    plurals to a stable stem makes both paths collide and overwrite instead.
+    """
+    text = re.sub(r"\s+", " ", (subject or "").strip().lower())[:60]
+    return _singularize(text)[:60]
+
+
+def _singularize(text: str) -> str:
+    """Conservative English plural folding; leaves non-trivial words alone."""
+    if len(text) <= 3 or not text.endswith("s"):
+        return text
+    if text.endswith(("ss", "us", "is")):  # class, status, analysis
+        return text
+    if text.endswith("ies") and len(text) > 4:  # allergies -> allergy
+        return text[:-3] + "y"
+    if text.endswith(("ches", "shes", "xes", "zes")):  # beaches -> beach
+        return text[:-2]
+    return text[:-1]  # peanuts -> peanut, dogs -> dog
 
 
 def _norm_date(value: Any) -> str | None:
