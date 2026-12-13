@@ -23,8 +23,10 @@ Remy · Daily brief for Singapore, Sun 13 Dec
 📍 Nearby:
 - Pet-friendly weekend events roundup ([SG Pet Events](https://...))
 - Free weekend activities incl. pet fair ([SGLIFESTYLE.SG](https://...))
-📰 Your topics:
-- Mpox cases hit record 76 in 2026 ([The Straits Times](https://...))
+📰 Today in Singapore:
+- Last trains extended past 1am on Christmas Eve ([Newswav](https://...))
+- Two new TEL/DTL stations open 26 Dec ([LTA](https://...))
+Tell me the topics you follow and I'll tailor this section for you.
 🧠 Used from memory:
    1) home city: Singapore
    2) health: allergic to pollen
@@ -36,6 +38,14 @@ The last line is a **real usage badge**, not decoration: model id, wall-clock la
 output tokens/sec and total tokens all come from the Nebius response for *that* reply.
 If the model is unavailable the badge says `fallback` and the brief is built from the raw
 tool data in code, so you still get a useful, linked answer.
+
+**Freshness.** The nearby search names the current month and year and asks Tavily for
+recent results only (last ~14 days); anything whose title, snippet or URL is still
+clearly dated in the past is dropped before it reaches the model, and the model is told
+to say "nothing current" rather than list an old event. **`📰 Your topics:` appears only
+when you have saved interests** — with none, the section is `📰 Today in <City>:` and
+favours light, useful local items (transport, weather alerts, openings, events) plus one
+line inviting you to name the topics you follow.
 
 ## Architecture
 
