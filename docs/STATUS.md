@@ -1,6 +1,54 @@
 # STATUS
 
-**Last updated:** 2026-12-13 · pi (auto-coder) — steps 0–3 independently re-verified after build
+**Last updated:** 2026-12-13 · pi (auto-coder) — Hark's v1 review feedback addressed (#1 stale results, #2 topics label)
+
+## v2 · Hark's v1 review — DONE (local commits only, not pushed)
+
+All three points from the review are implemented, tested and verified live against the
+real APIs. No changes to `remy.service`, `/opt/remy/shipmas-starter` or `agent/.env`.
+
+| # | feedback | what changed |
+|---|---|---|
+| 1 | December brief linked May/July 2026 events | query names current month+year; Tavily asked for last 14 days (`days`/`time_range`); `agent/freshness.py` drops items whose title/snippet/url is clearly in the past; prompt says drop + "one line if nothing current" |
+| 2 | "Your topics" + mpox counts with no saved interests | label is `📰 Today in <City>:` unless interests exist (both prompt and template, code-enforced); light local query (MRT/bus changes, road closures, openings); skip crime/disease; one-line invite to name topics |
+| 3 | tests | 41 offline tests (14 new), all pass in ~5 s |
+
+### Verification this session
+
+| check | result |
+|---|---|
+| `agent/test_smoke.py` | **41/41 pass**, offline, **~5 s** (was 27 tests / ~19 s) |
+| `scripts/try_local.py` Singapore example (corgi Mochi) | **5.0 s** end to end, ceiling 20 s |
+| `--loop`: brief / remember / recall / forget / help | 4.9 s / 1.5 s / 1 ms / 1 ms / 0 ms |
+| Live Singapore brief content | nearby = "Good Pet Fair, ends today", "World Christmas Market"; topics = "new TEL/DTL stations open 26 Dec", "last trains extended past 1am on Christmas Eve". No May/July items, no mpox, label `📰 Today in Singapore:`, invite present |
+| Live query strings | `events and things to do in Singapore December 2026 this week pet-friendly` · `Singapore MRT bus service changes, road closures and new shop openings December 2026` |
+| Hard rules 1–9 | untouched: ack first, 15 s guard + template fallback, `Remy` header, real weather+search+LLM, telemetry, badge from real usage, proxy only for Nebius, no secrets in logs |
+
+### Design notes worth a reviewer's eye
+
+- **Freshness is conservative.** No date in title/snippet/url → kept. A date today or in
+  the future → kept. Only an explicit past date (or `last year` / an earlier year) drops
+  the item, so ordinary evergreen "things to do this week" links survive.
+- **Tavily freshness knobs.** `days` (documented for `topic=news`) and `time_range`
+  (documented for `general`) are both sent; if the upstream ignores one, the code-side
+  filter and the query text still do the work.
+- **Local-news query is a different sentence on purpose.** Two near-identical queries
+  return the same hits, which put identical links under both sections in a live run.
+  The local query targets concrete light news, uses `topic=general` (the `news` index
+  returned off-city results and near-duplicates), and topics are de-duplicated against
+  nearby URLs in code.
+- **Label is enforced in code.** If the model writes `📰 Your topics:` while no
+  interests are saved, `_force_topics_label` rewrites that line; the invite line is
+  appended by code if the model omits it.
+- **Unsourced bullets are dropped.** A model bullet matching no supplied result is an
+  invented or remembered old event, so `_restore_links` removes it instead of showing a
+  link-less line.
+
+### Commits (local, in order)
+
+`feat(freshness)` · `fix(brief)` · `test:` · `docs(readme)` — see `git log`.
+
+---
 
 ## TL;DR
 
@@ -91,7 +139,7 @@ Noisy benchmark caveat: run-to-run spread on the 1-vCPU box is real (one DeepSee
 
 ## Step 3 · Tests — DONE
 
-- `agent/test_smoke.py`: **27 tests, all pass, fully offline** (tools + LLM faked).
+- `agent/test_smoke.py`: **41 tests, all pass, fully offline** (~5 s; tools + LLM faked).
   Covers: ack-before-reply ordering, `Remy` header, LLM timeout → template fallback,
   SLA guard, LLM exception safety, remember/recall/forget round-trip, plan expiry,
   overwrite-by-subject, plural/singular dedup, invalid-JSON extraction dropped, pet
