@@ -361,7 +361,7 @@ def write_report(results: list[dict], catalog: list[str], runs: int, prompt: str
     out.append("## Notes\n")
     out.append("- Hybrid reasoning models (DeepSeek-V4.x, GLM-5.x, Nemotron-3.x, Qwen3-30B) burn the "
                "`max_tokens` budget on hidden reasoning; with thinking left on, a 250-token budget "
-               "returns truncated or empty `content`. Benchmarks above run with "
+               "returns truncated or empty `content` (see the GLM-5.3-Flash row, 350/350 reasoning). Benchmarks above run with "
                "`chat_template_kwargs: {thinking: false}`, which is also what the agent uses.")
     out.append("- Candidate ids are resolved against the live `/v1/models` response, so retired ids are never hardcoded.")
     out.append("- This box cannot reach Nebius directly: all bench traffic used the `NEBIUS_PROXY` HTTP proxy.")

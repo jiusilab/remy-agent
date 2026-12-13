@@ -1,13 +1,12 @@
 """
-Merry Shipmas Fetch.ai uAgents / Agentverse Starter.
+Remy - a memory-carrying daily-brief agent for ASI:One (Fetch.ai + Nebius).
 
-Features:
-- Immediate ChatAcknowledgement on every inbound ChatMessage
-- Non-blocking Merry Shipmas telemetry via fetch_users_ping.track_shipmas_user(sender)
-  (only on non-empty user text messages, never on empty session control frames)
-- Hard 15-second SLA guard (asyncio.wait_for) with clean structured fallback
-- Bounded in-memory multi-turn conversation history per sender
-- Structured ASI:One response helper showing live model + latency proof
+Built on the Merry Shipmas Fetch.ai starter. Kept from the starter:
+- Immediate ChatAcknowledgement on every inbound ChatMessage (TASK.md rule #1)
+- Hard 15 s SLA guard with a useful structured fallback, never silence (rule #2)
+- Fire-and-forget Merry Shipmas telemetry with channel `fetch` and u_+24-hex (rule #5)
+Replaced: the stub `run_specialist_task` / blanket in-memory history now route to
+the Remy pipeline (tools.py + intent.py + memory.py + llm_client.py).
 """
 
 from __future__ import annotations
@@ -17,7 +16,6 @@ import asyncio
 import logging
 import os
 import time
-from collections import OrderedDict
 from datetime import datetime, timezone
 from typing import Awaitable, Callable, Sequence
 from uuid import uuid4
@@ -29,11 +27,15 @@ try:
 except ImportError:
     pass
 
+import pipeline
 from fetch_users_ping import track_shipmas_user
-from llm_client import complete_sync, resolve_llm_config
+from llm_client import format_badge, resolve_llm_config
 
 logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(name)s: %(message)s")
-LOGGER = logging.getLogger("shipmas.fetch_agent")
+# httpx logs every outbound URL at INFO; keep logs to lengths/timings only (rule #8).
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+LOGGER = logging.getLogger("remy.agent")
 
 _PLACEHOLDER_SEEDS = {
     "",
@@ -42,10 +44,7 @@ _PLACEHOLDER_SEEDS = {
     "shipmas-dev-seed-change-me",
 }
 
-_MAX_HISTORY_TURNS = 4
-_MAX_HISTORY_SENDERS = 256
-_HISTORY_TTL_SECONDS = 1800.0
-_CONVERSATION_HISTORY: OrderedDict[str, tuple[float, list[dict[str, str]]]] = OrderedDict()
+DEFAULT_AGENT_NAME = "Remy"
 
 
 def _float_env(name: str, default: float) -> float:
@@ -75,37 +74,6 @@ def is_placeholder_seed(seed: str) -> bool:
     return cleaned in _PLACEHOLDER_SEEDS or cleaned.startswith("replace-with-")
 
 
-def _get_history(sender: str) -> list[dict[str, str]]:
-    now = time.monotonic()
-    entry = _CONVERSATION_HISTORY.get(sender)
-    if not entry:
-        return []
-    ts, turns = entry
-    if now - ts > _HISTORY_TTL_SECONDS:
-        _CONVERSATION_HISTORY.pop(sender, None)
-        return []
-    _CONVERSATION_HISTORY.move_to_end(sender)
-    return list(turns)
-
-
-def _append_history(sender: str, user_text: str, reply_text: str) -> None:
-    if not sender:
-        return
-    now = time.monotonic()
-    turns = _get_history(sender)
-    turns.append({"role": "user", "content": user_text[:600]})
-    turns.append({"role": "assistant", "content": reply_text[:600]})
-    turns = turns[-(2 * _MAX_HISTORY_TURNS) :]
-    _CONVERSATION_HISTORY[sender] = (now, turns)
-    _CONVERSATION_HISTORY.move_to_end(sender)
-    while len(_CONVERSATION_HISTORY) > _MAX_HISTORY_SENDERS:
-        _CONVERSATION_HISTORY.popitem(last=False)
-
-
-def reset_history() -> None:
-    _CONVERSATION_HISTORY.clear()
-
-
 def extract_user_text(content_items: Sequence[object]) -> str:
     """Extract non-empty text parts while ignoring session control frames."""
     text_parts: list[str] = []
@@ -117,41 +85,49 @@ def extract_user_text(content_items: Sequence[object]) -> str:
     return "\n".join(text_parts).strip()
 
 
-def format_structured_reply(
-    *,
-    title: str,
-    summary: str,
-    actions: Sequence[str] = (),
-    model: str = "unconfigured",
-    latency_ms: int = 0,
-    status: str = "completed",
-) -> str:
-    """Build a crisp structured reply readable in ASI:One chat cards."""
-    lines = [
-        f"### {title}",
-        "",
-        summary.strip(),
-    ]
-    if actions:
-        lines.append("")
-        lines.append("**Next actions:**")
-        for idx, action in enumerate(actions, start=1):
-            lines.append(f"{idx}. {action}")
-    lines.append("")
-    lines.append(f"`status: {status} | model: {model} | latency: {latency_ms} ms`")
-    return "\n".join(lines)
+def ensure_remy_header(reply: str, *, kind: str = "brief") -> str:
+    """Rule #3: the first line of every reply starts with 'Remy'."""
+    text = (reply or "").strip()
+    if text.lower().startswith("remy"):
+        return text
+    stamp = datetime.now(timezone.utc).astimezone()
+    header = f"Remy · {kind} for {stamp.strftime('%a %d %b')}"
+    return header if not text else f"{header}\n{text}"
 
 
-async def run_specialist_task(
-    user_text: str,
-    *,
-    history: list[dict[str, str]] | None = None,
-) -> dict:
+def build_sla_fallback(*, elapsed_ms: int, reason: str, city: str = "") -> str:
     """
-    Replace or extend this function with your real tool call, external API call,
-    or stateful workflow. Keep total runtime well under 15 seconds.
+    Rule #2: on timeout/error send a useful template, never silence.
+    Still a Remy header and still a badge (marked `fallback`).
     """
-    return await asyncio.to_thread(complete_sync, user_text, history=history)
+    where = f" for {city}" if city else ""
+    head = f"Remy · Quick brief{where}\n"
+    if reason == "timeout":
+        body = (
+            "My live lookup ran past the reply deadline, so here is what I can still "
+            "tell you:\n"
+            "🌤 Weather: check your local forecast for the next 3 hours — an agent "
+            "reply is never a substitute for the warning on your weather app.\n"
+            "📍 Nearby: I could not finish the event search in time.\n"
+            "Send it again in a moment; a second try usually lands inside the window."
+        )
+    else:
+        body = (
+            "Something failed while I was assembling the brief, so I stopped early "
+            "instead of hanging.\n"
+            "Try naming your city in the message (e.g. \"I'm in Singapore, what's "
+            "today like?\") and I'll retry the full pipeline."
+        )
+    badge = format_badge({"ok": False, "model": reason or "timeout"})
+    return head + body + badge
+
+
+async def _safe_after_reply(coro: Awaitable[None]) -> None:
+    """Background work (memory extraction). Swallow errors, log type only."""
+    try:
+        await coro
+    except Exception as exc:  # noqa: BLE001
+        LOGGER.warning("background task failed: %s", type(exc).__name__)
 
 
 async def handle_user_query(
@@ -161,8 +137,9 @@ async def handle_user_query(
     sla_seconds: float | None = None,
     worker: Callable[[str], Awaitable[dict]] | None = None,
     track_usage: bool = True,
+    memory: object | None = None,
 ) -> str:
-    """Core async query handler enforcing the <15s SLA guard and telemetry ping."""
+    """Core async handler: SLA guard, telemetry, Remy header, badge."""
     clean_text = (user_text or "").strip()
     if not clean_text:
         return ""
@@ -172,58 +149,28 @@ async def handle_user_query(
 
     deadline = _float_env("AGENT_SLA_SECONDS", 15.0) if sla_seconds is None else sla_seconds
     started = time.perf_counter()
-    cfg = resolve_llm_config()
-    history = _get_history(sender)
 
     try:
         if worker is not None:
             result = await asyncio.wait_for(worker(clean_text), timeout=deadline)
         else:
             result = await asyncio.wait_for(
-                run_specialist_task(clean_text, history=history),
+                pipeline.run_pipeline(clean_text, sender=sender, memory=memory),
                 timeout=deadline,
             )
-        reply_summary = str(result.get("text", "")).strip()
-        _append_history(sender, clean_text, reply_summary)
-        return format_structured_reply(
-            title="Specialist Result",
-            summary=reply_summary,
-            actions=[
-                "Reply with a specific constraint to refine this result.",
-                "Ask me to run the next step in your workflow.",
-            ],
-            model=str(result.get("model", cfg["model_id"] or "unconfigured")),
-            latency_ms=int(result.get("latency_ms", 0)),
-            status="completed",
-        )
+        reply = str(result.get("reply", "")).strip()
+        if not reply:
+            raise RuntimeError("empty_reply")
+        return ensure_remy_header(reply)
     except asyncio.TimeoutError:
         elapsed_ms = int((time.perf_counter() - started) * 1000)
-        LOGGER.warning("SLA timeout after %d ms (deadline=%.1fs)", elapsed_ms, deadline)
-        return format_structured_reply(
-            title="Fast Fallback (SLA Guard Triggered)",
-            summary=(
-                "The upstream tool exceeded the agent's reply deadline, "
-                "so I returned early instead of hanging."
-            ),
-            actions=[
-                "Retry with a narrower request or fewer items.",
-                "Send 'status' to verify the agent is healthy.",
-            ],
-            model=cfg["model_id"] or "timeout-guard",
-            latency_ms=elapsed_ms,
-            status="fallback_timeout",
-        )
-    except Exception as exc:
+        LOGGER.warning("SLA timeout after %d ms (deadline=%.1fs, %d chars)",
+                       elapsed_ms, deadline, len(clean_text))
+        return build_sla_fallback(elapsed_ms=elapsed_ms, reason="timeout")
+    except Exception as exc:  # noqa: BLE001
         elapsed_ms = int((time.perf_counter() - started) * 1000)
-        LOGGER.error("Specialist task failed after %d ms: %s: %s", elapsed_ms, type(exc).__name__, exc)
-        return format_structured_reply(
-            title="Temporary Tool Error",
-            summary=f"Could not complete that request right now ({type(exc).__name__}).",
-            actions=["Try again in a few seconds with a concrete input."],
-            model=cfg["model_id"] or "error-guard",
-            latency_ms=elapsed_ms,
-            status="fallback_error",
-        )
+        LOGGER.error("pipeline failed after %d ms: %s", elapsed_ms, type(exc).__name__)
+        return build_sla_fallback(elapsed_ms=elapsed_ms, reason="error")
 
 
 def create_uagent():
@@ -246,7 +193,7 @@ def create_uagent():
         )
 
     agent = Agent(
-        name=os.getenv("AGENT_NAME", "shipmas-specialist"),
+        name=os.getenv("AGENT_NAME", DEFAULT_AGENT_NAME) or DEFAULT_AGENT_NAME,
         seed=seed or "shipmas-dev-seed-change-me",
         port=_int_env("AGENT_PORT", 8001),
         mailbox=os.getenv("AGENT_MAILBOX", "true").lower() == "true",
@@ -256,7 +203,7 @@ def create_uagent():
 
     @chat_proto.on_message(ChatMessage)
     async def on_chat_message(ctx: Context, sender: str, msg: ChatMessage):
-        # 1. Immediate acknowledgement so ASI:One knows the agent is alive
+        # 1. Immediate acknowledgement so ASI:One knows the agent is alive.
         await ctx.send(
             sender,
             ChatAcknowledgement(
@@ -265,7 +212,7 @@ def create_uagent():
             ),
         )
 
-        # 2. Inspect session lifecycle frames and extract user text
+        # 2. Session lifecycle frames + user text extraction.
         for item in msg.content:
             if isinstance(item, StartSessionContent):
                 ctx.logger.info("Chat session started (msg_id=%s)", msg.msg_id)
@@ -276,15 +223,15 @@ def create_uagent():
         if not user_text:
             return
 
-        # 3. Non-blocking Merry Shipmas usage ping (only for real user text messages)
+        # 3. Non-blocking usage ping (real text turns only).
         track_shipmas_user(sender)
         ctx.logger.info("Handling inbound text (%d chars)", len(user_text))
 
-        # 4. Run specialist workflow under the hard <15s SLA guard
+        # 4. Pipeline under the hard <15s SLA guard.
         reply_text = await handle_user_query(
             user_text,
             sender=sender,
-            track_usage=False,  # Already tracked in step 3
+            track_usage=False,  # Already tracked above.
         )
 
         await ctx.send(
@@ -305,18 +252,21 @@ def create_uagent():
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Merry Shipmas Fetch.ai uAgent starter")
+    parser = argparse.ArgumentParser(description="Remy - daily brief agent")
     parser.add_argument(
         "--local-test",
         type=str,
         default=None,
-        help="Run a single query locally and print the structured reply without starting uAgents.",
+        help="Run one query locally, print the reply, do not start uAgents or send telemetry.",
     )
     args = parser.parse_args()
 
     if args.local_test is not None:
+        started = time.perf_counter()
         output = asyncio.run(handle_user_query(args.local_test, track_usage=False))
+        elapsed = int((time.perf_counter() - started) * 1000)
         print(output)
+        print(f"\n[local-test] {elapsed} ms | model={resolve_llm_config()['model_id'] or 'unconfigured'}")
         return
 
     agent = create_uagent()
