@@ -1,15 +1,36 @@
 # STATUS
 
-**Last updated:** 2026-12-13 · pi (auto-coder)
+**Last updated:** 2026-12-13 · pi (auto-coder) — steps 0–3 independently re-verified after build
 
 ## TL;DR
 
 Steps 0–3 of `TASK.md` are **done** and committed locally (nothing pushed, no remotes added).
-The pipeline works end to end against real Open-Meteo, Tavily and Nebius (via `NEBIUS_PROXY`).
-26 offline tests pass. Every README example prompt finishes in ≤ 5.5 s (ceiling 20 s).
+Re-ran everything against the real APIs this session: 27 offline tests pass and every live
+prompt comes back inside the SLA. One real bug was found and fixed (duplicate facts when the
+rule writer and the LLM extractor disagreed on plurality — see “Fixed this session”).
 
 **Action needed from Hark/zoey:** set `NEBIUS_MODEL_ID` in `agent/.env` (symlink to the live
 `.env`). I did not touch `.env`. Recommended value below.
+
+### Verified this session
+
+| check | result |
+|---|---|
+| `agent/test_smoke.py` | **27/27 pass**, offline (~12 s) |
+| Live brief, example prompt | **5.5 s** end to end (ceiling 20 s) |
+| Live `remember` → `recall` → `forget` | 1.6 s write, <10 ms reads, dedup correct |
+| `help` / no-city / recall-by-number | correct, <10 ms |
+| Hard rules 1–9 | spot-checked in code: ack-first, 15 s guard, `Remy` header, real weather+search+LLM, `channel: fetch` + `u_`+24 hex telemetry, Nebius badge from real usage, proxy only for Nebius (`tools.py` uses `trust_env=False`), no secrets in logs |
+
+### Fixed this session
+
+- **Duplicate facts (plural mismatch).** `remember that I'm allergic to peanuts` stored two
+  rows: the rule writer wrote subject `peanuts`, the background LLM extractor wrote `peanut`,
+  and `ON CONFLICT(uid, kind, subject)` cannot merge different strings. `_norm_subject` now
+  folds simple English plurals (`peanuts→peanut`, `allergies→allergy`, but leaves `status`,
+  `analysis`, `class` intact), so both writers collide and overwrite. Regression test added:
+  `test_plural_and_singular_subject_do_not_duplicate`. Commit `fix(memory): fold simple
+  plurals…`.
 
 ## Step 0 · Model benchmark — DONE
 
@@ -70,12 +91,12 @@ Noisy benchmark caveat: run-to-run spread on the 1-vCPU box is real (one DeepSee
 
 ## Step 3 · Tests — DONE
 
-- `agent/test_smoke.py`: **26 tests, all pass, fully offline** (tools + LLM faked).
+- `agent/test_smoke.py`: **27 tests, all pass, fully offline** (tools + LLM faked).
   Covers: ack-before-reply ordering, `Remy` header, LLM timeout → template fallback,
   SLA guard, LLM exception safety, remember/recall/forget round-trip, plan expiry,
-  overwrite-by-subject, invalid-JSON extraction dropped, pet ask-once/decline/yes,
-  no raw sender in DB, telemetry payload shape (`channel: fetch`, `u_` + 24 hex, ingest
-  key, no sender), intent + city + pet-name parsing.
+  overwrite-by-subject, plural/singular dedup, invalid-JSON extraction dropped, pet
+  ask-once/decline/yes, no raw sender in DB, telemetry payload shape (`channel: fetch`,
+  `u_` + 24 hex, ingest key, no sender), intent + city + pet-name parsing.
 - `scripts/try_local.py "<prompt>"` runs the full pipeline without uAgents and prints the
   reply plus end-to-end ms with an OK/TOO SLOW verdict. `--loop`, `--json`, `--intent`.
 - Measured locally (real APIs, real Nebius): brief 5.2 s, remember 1.3 s, recall/forget/help
