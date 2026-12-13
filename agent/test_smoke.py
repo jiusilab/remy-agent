@@ -33,6 +33,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import freshness
 import agent
 import extract
 import fetch_users_ping
@@ -111,7 +112,9 @@ async def fake_weather(_place: dict) -> dict:
 
 
 async def fake_tavily(query: str, *, max_results: int = 3, topic: str = "general",
-                      days: int | None = None) -> dict:
+                      days: int | None = None, time_range: str | None = None) -> dict:
+    fake_tavily.calls.append({"query": query, "max_results": max_results,
+                             "topic": topic, "days": days, "time_range": time_range})
     return {
         "ok": True,
         "query": query,
@@ -123,6 +126,9 @@ async def fake_tavily(query: str, *, max_results: int = 3, topic: str = "general
         ][:max_results],
         "latency_ms": 300,
     }
+
+
+fake_tavily.calls = []  # type: ignore[attr-defined]
 
 
 class _TelemetryServer:
@@ -151,7 +157,12 @@ class _TelemetryServer:
 
         self._server = HTTPServer(("127.0.0.1", 0), Handler)
         self.base_url = f"http://127.0.0.1:{self._server.server_address[1]}"
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread = threading.Thread(
+            # Small poll interval: the default 0.5 s made every test's teardown wait
+            # half a second, which pushed the whole suite towards the 20 s ceiling.
+            target=lambda: self._server.serve_forever(poll_interval=0.01),
+            daemon=True,
+        )
         self._thread.start()
 
     def close(self) -> None:
@@ -163,8 +174,19 @@ class _TelemetryServer:
 # Base class
 # --------------------------------------------------------------------------
 class RemyTestBase(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        # One telemetry sink for the whole class: starting/stopping an HTTP server
+        # per test is pure overhead and the payload assertions stay isolated.
+        cls.telemetry = _TelemetryServer()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.telemetry.close()
+
     def setUp(self) -> None:
         self._orig_env = dict(os.environ)
+        self.telemetry.calls.clear()
         self._tmp = tempfile.TemporaryDirectory()
         self.dir = Path(self._tmp.name)
         os.environ["REMY_DATA_DIR"] = str(self.dir)
@@ -174,7 +196,6 @@ class RemyTestBase(unittest.TestCase):
         os.environ["LLM_TIMEOUT_SECONDS"] = "8"
         agent.reset_memory()
         self.store = memory.MemoryStore(self.dir / "memory.db", key=b"unit-test-memory-key")
-        self.telemetry = _TelemetryServer()
         os.environ["MS_USERS_ENDPOINT"] = f"{self.telemetry.base_url}/api/v1/public/users"
         os.environ["MS_PROJECT_ID"] = "proj_remy_smoke"
         os.environ["MS_INGEST_KEY"] = "test-ingest-key"
@@ -189,7 +210,6 @@ class RemyTestBase(unittest.TestCase):
     def tearDown(self) -> None:
         for patcher in self._patches:
             patcher.stop()
-        self.telemetry.close()
         self._tmp.cleanup()
         os.environ.clear()
         os.environ.update(self._orig_env)
@@ -521,6 +541,199 @@ class TelemetryTests(RemyTestBase):
         with patch("urllib.request.urlopen", side_effect=OSError("unreachable")) as req:
             fetch_users_ping._post_ping(SENDER)
         req.assert_called_once()
+
+
+class FreshnessTests(unittest.TestCase):
+    """Hark's v1 feedback #1: no May/July events in a December brief."""
+
+    TODAY = date(2026, 12, 13)
+
+    def test_stale_detection_examples(self) -> None:
+        stale = [
+            "Sakura festival May 2026",
+            "Weekend guide: July 2026",
+            "Event on 12 July 2026",
+            "WEEKEND MAY 2026 round-up",
+            "Last year's lantern parade",
+            "2025 highlights reel",
+        ]
+        for title in stale:
+            self.assertTrue(freshness.is_stale({"title": title}, today=self.TODAY), title)
+        fresh = [
+            "Best things to do in Singapore this week",
+            "13 Dec 2026: Christmas Wonderland opens",
+            "Happening Sat 20 Dec 2026",
+            "December 13, 2026 meetup",
+            "CNA: mpox cases rise",  # undated -> kept; the prompt handles noise
+        ]
+        for title in fresh:
+            self.assertFalse(freshness.is_stale({"title": title}, today=self.TODAY), title)
+
+    def test_stale_in_url(self) -> None:
+        self.assertTrue(freshness.is_stale(
+            {"url": "https://example.com/2026/05/event"}, today=self.TODAY))
+        self.assertFalse(freshness.is_stale(
+            {"url": "https://example.com/2026/12/20"}, today=self.TODAY))
+
+    def test_query_names_current_month_and_year(self) -> None:
+        collected = asyncio.run(pipeline._collect(
+            "Singapore", [], False, [], today=self.TODAY))
+        self.assertIn("December 2026", collected["nearby_query"])
+        self.assertIn("December 2026", collected["topic_query"])
+        # Tavily freshness: last ~14 days for events, recent for news.
+        calls = fake_tavily.calls[-2:]
+        nearby_call = next(c for c in calls if "things to do" in c["query"])
+        self.assertEqual(nearby_call["days"], freshness.NEARBY_FRESH_DAYS)
+        self.assertEqual(nearby_call["time_range"], freshness.NEARBY_TIME_RANGE)
+        self.assertLessEqual(freshness.NEARBY_FRESH_DAYS, 14)
+
+    def test_prompt_tells_llm_to_drop_past_items(self) -> None:
+        data = {
+            "place": {"ok": True, "name": "Singapore", "country": "Singapore"},
+            "weather": {"ok": False},
+            "nearby": {"ok": True, "items": []},
+            "topics": {"ok": True, "items": []},
+            "topic_mode": "local",
+            "month_year": "December 2026",
+        }
+        prompt = pipeline.build_brief_user_prompt(
+            "brief me", data, city="Singapore", today=self.TODAY)
+        self.assertIn("clearly dated before today", prompt)
+        self.assertIn("Sun 13 Dec 2026", prompt)
+        self.assertIn("none current", prompt)
+
+    def test_stale_items_never_reach_the_llm(self) -> None:
+        stale_items = [
+            {"title": "Singapore Food Festival July 2026", "url": "https://example.com/old1",
+             "snippet": "July 2026"},
+            {"title": "Sakura matsuri May 2026", "url": "https://example.com/old2",
+             "snippet": "May 2026"},
+        ]
+
+        async def stale_tavily(query: str, **_: object) -> dict:
+            return {"ok": True, "query": query, "items": list(stale_items), "latency_ms": 10}
+
+        seen: dict[str, str] = {}
+
+        async def capture_complete(messages, **_: object) -> dict:
+            seen["prompt"] = messages[0]["content"]
+            return fake_llm_ok()
+
+        with patch("pipeline.tavily_search", stale_tavily), \
+             patch.object(pipeline, "complete", capture_complete):
+            result = asyncio.run(pipeline.handle_brief(
+                "I'm in Singapore, brief me", today=self.TODAY))
+        self.assertNotIn("example.com/old1", seen["prompt"])
+        self.assertNotIn("example.com/old2", seen["prompt"])
+        self.assertEqual(result["data"]["nearby"]["dropped_stale"], 2)
+
+    def test_template_says_nothing_current_instead_of_old_events(self) -> None:
+        data = {
+            "place": {"ok": True, "name": "Singapore"},
+            "weather": {"ok": False},
+            "nearby": {"ok": True, "items": [], "dropped_stale": 3},
+            "topics": {"ok": True, "items": [], "dropped_stale": 1},
+            "topic_mode": "local",
+        }
+        body = pipeline.build_template_brief(city="Singapore", today=self.TODAY, data=data)
+        self.assertIn("nothing current nearby this week", body.lower())
+
+    def test_unsourced_bullet_is_dropped(self) -> None:
+        # A model bullet that matches no supplied result = an invented/old event.
+        data = {
+            "nearby": {"ok": True, "items": [
+                {"title": "Christmas Market at the Bay", "url": "https://example.com/market"}]},
+            "topics": {"ok": False, "items": []},
+        }
+        body = (
+            "Remy · Daily brief for Singapore, Sun 13 Dec\n"
+            "📍 Nearby:\n"
+            "- Christmas Market at the Bay\n"
+            "- Sakura festival in July\n"
+        )
+        fixed = pipeline._restore_links(body, data)
+        self.assertIn("https://example.com/market", fixed)
+        self.assertNotIn("Sakura festival", fixed)
+
+
+class TopicsLabelTests(RemyTestBase):
+    """Hark's v1 feedback #2: 'Your topics' only when interests are saved."""
+
+    def test_no_interests_uses_today_in_city_and_invites_topics(self) -> None:
+        reply = asyncio.run(self._ask("I'm in Singapore, brief me", llm=fake_llm_timeout))
+        self.assertIn("📰 Today in Singapore:", reply)
+        self.assertNotIn("Your topics", reply)
+        self.assertIn("topics you follow", reply.lower())
+
+    def test_local_query_avoids_alarm_topics(self) -> None:
+        fake_tavily.calls.clear()
+        asyncio.run(self._ask("I'm in Singapore, brief me", llm=fake_llm_timeout))
+        # nearby + topics are the only two searches; take the topics one.
+        news = [c for c in fake_tavily.calls if c is not fake_tavily.calls[0]]
+        self.assertEqual(len(news), 1)
+        query = news[0]["query"].lower()
+        self.assertIn("mrt bus service changes", query)
+        self.assertIn("new shop openings", query)
+        self.assertIn(date.today().strftime("%B %Y").lower(), query)
+        # Not the old catch-all, and not phrased like the nearby query.
+        self.assertNotIn("local news this week", query)
+        self.assertNotIn("things to do in", query)
+        self.assertNotIn("mpox", query)
+
+    def test_topic_results_never_duplicate_nearby_links(self) -> None:
+        shared = {"title": "Same link", "url": "https://example.com/shared",
+                  "snippet": "appears in both searches"}
+
+        async def dup_tavily(query: str, **_: object) -> dict:
+            return {"ok": True, "query": query, "items": [dict(shared)], "latency_ms": 5}
+
+        with patch("pipeline.tavily_search", dup_tavily):
+            data = asyncio.run(pipeline._collect(
+                "Singapore", [], False, [], today=date(2026, 12, 13)))
+        self.assertEqual([i["url"] for i in data["nearby"]["items"]],
+                         ["https://example.com/shared"])
+        self.assertEqual(data["topics"]["items"], [])
+
+    def test_llm_label_is_overridden_when_no_interests(self) -> None:
+        reply = asyncio.run(self._ask("I'm in Singapore, brief me"))  # LLM says "Your topics:"
+        self.assertNotIn("Your topics", reply)
+        self.assertIn("📰 Today in Singapore:", reply)
+        self.assertIn("topics you follow", reply.lower())
+
+    def test_saved_interest_keeps_your_topics_label(self) -> None:
+        uid = self.store.uid_for(SENDER)
+        self.store.upsert_fact(uid, kind="home_city", subject="home_city", value="Singapore")
+        self.store.upsert_fact(uid, kind="interest", subject="f1", value="F1 racing")
+        reply = asyncio.run(self._ask("brief me", llm=fake_llm_timeout))
+        self.assertIn("📰 Your topics:", reply)
+        self.assertNotIn("📰 Today in", reply)
+        self.assertNotIn("topics you follow", reply.lower())
+
+    def test_interest_query_is_used_for_news(self) -> None:
+        uid = self.store.uid_for(SENDER)
+        self.store.upsert_fact(uid, kind="home_city", subject="home_city", value="Singapore")
+        self.store.upsert_fact(uid, kind="interest", subject="f1", value="F1 racing")
+        fake_tavily.calls.clear()
+        asyncio.run(self._ask("brief me", llm=fake_llm_timeout))
+        news = [c for c in fake_tavily.calls if c["topic"] == "news"]
+        self.assertEqual(len(news), 1)
+        self.assertIn("F1", news[0]["query"])
+
+    def test_local_mode_skips_disease_writing(self) -> None:
+        # The prompt must steer the model away from case counts in local mode.
+        data = {
+            "place": {"ok": True, "name": "Singapore", "country": "Singapore"},
+            "weather": {"ok": False},
+            "nearby": {"ok": True, "items": []},
+            "topics": {"ok": True, "items": []},
+            "topic_mode": "local",
+            "month_year": "December 2026",
+        }
+        prompt = pipeline.build_brief_user_prompt(
+            "brief me", data, city="Singapore", today=date(2026, 12, 13))
+        self.assertIn("📰 Today in Singapore:", prompt)
+        self.assertIn("Skip crime, disease", prompt)
+        self.assertIn("topics you follow", prompt)
 
 
 class IntentTests(unittest.TestCase):
