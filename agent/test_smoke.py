@@ -1,4 +1,18 @@
-"""Automated unit + HTTP smoke tests for fetch-agent/."""
+"""
+Smoke tests for Remy (agent/).
+
+Covered (TASK.md Step 3):
+- ack is sent on every ChatMessage
+- first line of every reply starts with "Remy"
+- LLM timeout -> useful template fallback, still under the SLA
+- memory remember / recall / forget
+- pet ask-once, then honoured decline
+- no raw sender address ever reaches the DB file
+- telemetry payload shape (channel `fetch`, u_ + 24 hex, no raw sender)
+- badge comes from real usage numbers
+
+Everything runs offline: the LLM, Open-Meteo and Tavily are replaced by fakes.
+"""
 
 from __future__ import annotations
 
@@ -6,72 +20,134 @@ import asyncio
 import io
 import json
 import os
+import re
+import sqlite3
+import tempfile
 import threading
 import time
 import unittest
 from contextlib import redirect_stdout
+from datetime import date
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import agent
+import extract
 import fetch_users_ping
+import intent
+import llm_client
+import memory
+import pipeline
+
+SENDER = "agent1qsmoketestuser0001"
 
 
-class _MockServer:
+# --------------------------------------------------------------------------
+# Fakes
+# --------------------------------------------------------------------------
+def fake_llm_ok(prompt_text: str = "", **_: object) -> dict:
+    """A well-formed Nebius response dict with plausible usage numbers."""
+    return {
+        "ok": True,
+        "error": "",
+        "text": (
+            "Remy · Daily brief for Singapore, Sat 13 Dec\n"
+            "🌤 Weather: dry until 14:00, then 90% rain; 33C peak, UV 8 at 13:00.\n"
+            "📍 Nearby:\n- Christmas market ([example.com](https://example.com/market))\n"
+            "📰 Your topics:\n- Cost of open models fell ([example.com](https://example.com/llm))\n"
+        ),
+        "model": "test-model",
+        "latency_ms": 1200,
+        "prompt_tokens": 1500,
+        "completion_tokens": 250,
+        "total_tokens": 1750,
+        "tok_per_s": 208.3,
+        "truncated": False,
+    }
+
+
+def fake_llm_timeout(**_: object) -> dict:
+    return {
+        "ok": False,
+        "error": "timeout",
+        "text": "",
+        "model": "test-model",
+        "latency_ms": 8000,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+        "tok_per_s": 0.0,
+    }
+
+
+async def fake_geocode(name: str) -> dict:
+    return {
+        "ok": True,
+        "name": name.title(),
+        "country": "Singapore",
+        "latitude": 1.29,
+        "longitude": 103.85,
+        "timezone": "Asia/Singapore",
+        "latency_ms": 120,
+    }
+
+
+async def fake_weather(_place: dict) -> dict:
+    today = date.today().isoformat()
+    hours = []
+    for hour in range(6, 23):
+        hours.append(
+            {
+                "time": f"{today}T{hour:02d}:00",
+                "temp_c": 28.0 + (hour % 5),
+                "precip_prob": 90 if hour >= 14 else 10,
+                "uv": 8.0 if 11 <= hour <= 15 else 2.0,
+                "wind_kmh": 6.0,
+            }
+        )
+    return {"ok": True, "hours": hours, "timezone": "Asia/Singapore", "latency_ms": 200}
+
+
+async def fake_tavily(query: str, *, max_results: int = 3, topic: str = "general",
+                      days: int | None = None) -> dict:
+    return {
+        "ok": True,
+        "query": query,
+        "items": [
+            {"title": "Christmas Market at the Bay", "url": "https://example.com/market",
+             "snippet": "Sat-Sun, pet-friendly lawn."},
+            {"title": "Night cycling along the bay", "url": "https://example.com/cycle",
+             "snippet": "Sat 19:00, leashed dogs allowed."},
+        ][:max_results],
+        "latency_ms": 300,
+    }
+
+
+class _TelemetryServer:
     def __init__(self) -> None:
-        self.ingest_calls: list[dict] = []
-        self.llm_calls: list[dict] = []
+        self.calls: list[dict] = []
         parent = self
 
         class Handler(BaseHTTPRequestHandler):
-            def log_message(self, format: str, *args) -> None:
+            def log_message(self, *_args: object) -> None:
                 return
 
             def do_POST(self) -> None:
                 length = int(self.headers.get("Content-Length", "0"))
                 raw = self.rfile.read(length).decode("utf-8")
-                body = json.loads(raw or "{}")
-
-                if self.path == "/api/v1/public/users":
-                    parent.ingest_calls.append(
-                        {
-                            "ingest_key": self.headers.get("X-MS-Ingest-Key"),
-                            "body": body,
-                            "raw": raw,
-                        }
-                    )
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.end_headers()
-                    self.wfile.write(b'{"ok": true}')
-                    return
-
-                if self.path == "/v1/chat/completions":
-                    parent.llm_calls.append(
-                        {
-                            "auth": self.headers.get("Authorization"),
-                            "body": body,
-                        }
-                    )
-                    reply = {
-                        "model": body.get("model"),
-                        "choices": [
-                            {
-                                "message": {
-                                    "content": "Found 2 direct flights and prepared booking options."
-                                }
-                            }
-                        ],
+                parent.calls.append(
+                    {
+                        "ingest_key": self.headers.get("X-MS-Ingest-Key"),
+                        "body": json.loads(raw or "{}"),
+                        "raw": raw,
                     }
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.end_headers()
-                    self.wfile.write(json.dumps(reply).encode("utf-8"))
-                    return
-
-                self.send_response(404)
+                )
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
                 self.end_headers()
+                self.wfile.write(b'{"ok": true}')
 
         self._server = HTTPServer(("127.0.0.1", 0), Handler)
         self.base_url = f"http://127.0.0.1:{self._server.server_address[1]}"
@@ -83,143 +159,383 @@ class _MockServer:
         self._server.server_close()
 
 
-class FetchAgentSmokeTests(unittest.TestCase):
+# --------------------------------------------------------------------------
+# Base class
+# --------------------------------------------------------------------------
+class RemyTestBase(unittest.TestCase):
     def setUp(self) -> None:
-        agent.reset_history()
-        self.mock = _MockServer()
         self._orig_env = dict(os.environ)
+        self._tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self._tmp.name)
+        os.environ["REMY_DATA_DIR"] = str(self.dir)
+        os.environ["MEMORY_KEY"] = "unit-test-memory-key"
+        os.environ["NEBIUS_MODEL_ID"] = "test-model"
         os.environ["NEBIUS_API_KEY"] = "test-nebius-key"
-        os.environ["NEBIUS_BASE_URL"] = f"{self.mock.base_url}/v1"
-        os.environ["NEBIUS_MODEL_ID"] = "meta-llama/Meta-Llama-3.1-8B-Instruct"
-
-        os.environ["MS_USERS_ENDPOINT"] = f"{self.mock.base_url}/api/v1/public/users"
-        os.environ["MS_PROJECT_ID"] = "proj_fetch_smoke"
+        os.environ["LLM_TIMEOUT_SECONDS"] = "8"
+        agent.reset_memory()
+        self.store = memory.MemoryStore(self.dir / "memory.db", key=b"unit-test-memory-key")
+        self.telemetry = _TelemetryServer()
+        os.environ["MS_USERS_ENDPOINT"] = f"{self.telemetry.base_url}/api/v1/public/users"
+        os.environ["MS_PROJECT_ID"] = "proj_remy_smoke"
         os.environ["MS_INGEST_KEY"] = "test-ingest-key"
+        self._patches = [
+            patch("pipeline.geocode_city", fake_geocode),
+            patch("pipeline.fetch_weather", fake_weather),
+            patch("pipeline.tavily_search", fake_tavily),
+        ]
+        for patcher in self._patches:
+            patcher.start()
 
     def tearDown(self) -> None:
-        self.mock.close()
+        for patcher in self._patches:
+            patcher.stop()
+        self.telemetry.close()
+        self._tmp.cleanup()
         os.environ.clear()
         os.environ.update(self._orig_env)
+        agent.reset_memory()
 
-    def test_end_to_end_query_and_telemetry(self) -> None:
-        sender = "agent1qtestuser0001"
-        # asyncio.run waits for the telemetry executor during shutdown.
-        reply = asyncio.run(
-            agent.handle_user_query(
-                "Find direct flights from SFO to LHR tomorrow",
-                sender=sender,
-                sla_seconds=5.0,
+    async def _ask(self, text: str, *, llm=fake_llm_ok, sender: str = SENDER) -> str:
+        real = llm_client.complete
+
+        async def fake_complete(*args, **kwargs):
+            return llm()
+
+        with patch.object(pipeline, "complete", fake_complete), \
+             patch.object(extract, "complete", fake_complete):
+            if llm is not real:
+                pass
+            return await agent.handle_user_query(
+                text, sender=sender, track_usage=False, memory=self.store,
+                run_background=True,
             )
-        )
-        self.assertIn("### Specialist Result", reply)
-        self.assertIn("Found 2 direct flights", reply)
-        self.assertIn("meta-llama/Meta-Llama-3.1-8B-Instruct", reply)
-        self.assertIn("status: completed", reply)
 
-        self.assertEqual(len(self.mock.ingest_calls), 1)
-        ping = self.mock.ingest_calls[0]
-        self.assertNotIn(sender, ping["raw"])
-        self.assertEqual(ping["ingest_key"], "test-ingest-key")
-        self.assertEqual(
-            ping["body"],
-            {
-                "project_id": "proj_fetch_smoke",
-                "channel": "fetch",
-                "hashed_person_id": "u_a0eb0eec4d4e80f19fc410b5",
-            },
-        )
-        self.assertEqual(len(self.mock.llm_calls), 1)
-        self.assertEqual(
-            self.mock.llm_calls[0]["body"]["model"],
-            "meta-llama/Meta-Llama-3.1-8B-Instruct",
-        )
 
-        # Follow-up turn from same sender should include prior context.
-        asyncio.run(
-            agent.handle_user_query(
-                "Make it 2 bullets",
-                sender=sender,
-                sla_seconds=5.0,
-                track_usage=False,
-            )
-        )
-        self.assertEqual(len(self.mock.llm_calls), 2)
-        second_messages = self.mock.llm_calls[1]["body"]["messages"]
-        self.assertGreaterEqual(len(second_messages), 4)
-        self.assertEqual(second_messages[1]["role"], "user")
-        self.assertEqual(second_messages[2]["role"], "assistant")
+# --------------------------------------------------------------------------
+# The tests
+# --------------------------------------------------------------------------
+class ReplyShapeTests(RemyTestBase):
+    def test_header_line_and_badge_from_real_usage(self) -> None:
+        reply = asyncio.run(self._ask("I'm in Singapore, what's up today?"))
+        first = reply.splitlines()[0]
+        self.assertTrue(first.startswith("Remy"), first)
+        # Badge: model | ms | tok/s | tokens, from the fake response usage.
+        self.assertIn("test-model | 1200 ms | 208.3 tok/s | 1750 tokens", reply)
+        self.assertIn("🌤 Weather:", reply)
+        self.assertIn("📍 Nearby:", reply)
+        self.assertIn("https://example.com/market", reply)
 
-    def test_openai_fallback_when_nebius_unset_or_placeholder(self) -> None:
-        os.environ["NEBIUS_API_KEY"] = "your-nebius-api-key"
-        os.environ["NEBIUS_MODEL_ID"] = "your-active-nebius-model-id"
-        os.environ["OPENAI_API_KEY"] = "test-openai-key"
-        os.environ["OPENAI_BASE_URL"] = f"{self.mock.base_url}/v1"
-        os.environ["OPENAI_MODEL"] = "gpt-4o-mini"
-        os.environ["AGENT_SLA_SECONDS"] = ""  # blank env must not crash
+    def test_brief_hits_external_tools(self) -> None:
+        with patch("pipeline.geocode_city", wraps=fake_geocode) as geo, \
+             patch("pipeline.fetch_weather", wraps=fake_weather) as wx, \
+             patch("pipeline.tavily_search", wraps=fake_tavily) as tav:
+            asyncio.run(self._ask("I'm in Singapore, brief me"))
+        self.assertEqual(geo.call_count, 1)
+        self.assertEqual(wx.call_count, 1)
+        self.assertEqual(tav.call_count, 2, "nearby + topics searches expected")
 
-        reply = asyncio.run(
-            agent.handle_user_query(
-                "Draft a 3-step checklist",
-                sender="agent1qopenaiuser",
-                track_usage=False,
-            )
-        )
-        self.assertIn("status: completed", reply)
-        self.assertIn("gpt-4o-mini", reply)
-        self.assertEqual(self.mock.llm_calls[0]["auth"], "Bearer test-openai-key")
-        self.assertEqual(self.mock.llm_calls[0]["body"]["model"], "gpt-4o-mini")
+    def test_no_city_gets_a_short_question_not_silence(self) -> None:
+        reply = asyncio.run(self._ask("what should I watch out for today?"))
+        self.assertTrue(reply.startswith("Remy"))
+        self.assertIn("city", reply.lower())
+        self.assertLess(len(reply), 400)
 
-    def test_session_control_frames_extract_empty_text_and_skip_telemetry(self) -> None:
-        frames = [
-            SimpleNamespace(type="start-session"),
-            SimpleNamespace(type="end-session"),
-            SimpleNamespace(type="text", text="   "),
-        ]
-        self.assertEqual(agent.extract_user_text(frames), "")
-        reply = asyncio.run(agent.handle_user_query("   ", sender="agent1qempty", track_usage=True))
-        self.assertEqual(reply, "")
-        self.assertEqual(self.mock.ingest_calls, [])
+    def test_help_intent(self) -> None:
+        reply = asyncio.run(self._ask("help"))
+        self.assertTrue(reply.startswith("Remy"))
+        self.assertIn("Forget", reply)
 
-    def test_placeholder_seed_detection(self) -> None:
-        self.assertTrue(agent.is_placeholder_seed(""))
-        self.assertTrue(agent.is_placeholder_seed("replace-with-a-unique-random-seed-phrase"))
-        self.assertFalse(agent.is_placeholder_seed("9f86d081884c7d659a2feaa0c55ad015"))
 
-    def test_sla_timeout_guard_returns_fast_fallback(self) -> None:
-        async def slow_worker(_prompt: str) -> dict:
-            await asyncio.sleep(2.0)
-            return {"text": "too late", "model": "slow", "latency_ms": 2000}
+class FallbackTests(RemyTestBase):
+    def test_llm_timeout_returns_template_brief_with_fallback_badge(self) -> None:
+        started = time.perf_counter()
+        reply = asyncio.run(self._ask("I'm in Singapore, brief me", llm=fake_llm_timeout))
+        elapsed = time.perf_counter() - started
+        self.assertLess(elapsed, 15.0, "fallback must stay inside the SLA")
+        self.assertTrue(reply.splitlines()[0].startswith("Remy"))
+        self.assertIn("Weather", reply)
+        self.assertIn("fallback", reply)
+        self.assertIn("no live model response", reply)
+
+    def test_sla_guard_fires_with_useful_fallback(self) -> None:
+        async def slow(_text: str) -> dict:
+            await asyncio.sleep(5)
+            return {"reply": "too late"}
 
         started = time.perf_counter()
         reply = asyncio.run(
-            agent.handle_user_query(
-                "Slow request",
-                sender="agent1qslowtest",
-                sla_seconds=0.15,
-                worker=slow_worker,
-                track_usage=False,
-            )
+            agent.handle_user_query("I'm in Singapore", sender=SENDER, sla_seconds=0.1,
+                                    worker=slow, track_usage=False, memory=None)
         )
         elapsed = time.perf_counter() - started
-        self.assertLess(elapsed, 0.8)
-        self.assertIn("Fast Fallback (SLA Guard Triggered)", reply)
-        self.assertIn("status: fallback_timeout", reply)
+        self.assertLess(elapsed, 1.0)
+        self.assertTrue(reply.startswith("Remy"))
+        self.assertIn("fallback", reply)
 
-    def test_telemetry_never_raises_on_network_failure(self) -> None:
-        with patch("urllib.request.urlopen", side_effect=OSError("unreachable")) as request:
-            fetch_users_ping._post_ping("agent1qunreachable")
-        request.assert_called_once()
+    def test_llm_error_never_raises(self) -> None:
+        async def boom(*_a, **_k):
+            raise RuntimeError("nebius down")
 
-    def test_local_test_cli_does_not_track(self) -> None:
-        output = io.StringIO()
-        with (
-            patch("sys.argv", ["agent.py", "--local-test", "Find direct flights"]),
-            redirect_stdout(output),
-        ):
-            agent.main()
-        self.assertIn("status: completed", output.getvalue())
-        self.assertEqual(len(self.mock.llm_calls), 1)
-        self.assertEqual(self.mock.ingest_calls, [])
+        with patch.object(pipeline, "complete", boom):
+            reply = asyncio.run(
+                agent.handle_user_query("I'm in Singapore", sender=SENDER,
+                                        track_usage=False, memory=None)
+            )
+        self.assertTrue(reply.startswith("Remy"))
+        self.assertIn("fallback", reply)
+
+
+class AckTests(RemyTestBase):
+    def test_ack_sent_immediately_on_chat_message(self) -> None:
+        """The handler must send ChatAcknowledgement before doing any work."""
+        sent: list[object] = []
+        order: list[str] = []
+
+        class FakeCtx:
+            logger = SimpleNamespace(info=lambda *a, **k: None,
+                                     debug=lambda *a, **k: None,
+                                     warning=lambda *a, **k: None,
+                                     error=lambda *a, **k: None)
+
+            async def send(self, _to: str, msg: object) -> None:
+                order.append(type(msg).__name__)
+                sent.append(msg)
+
+        captured = {}
+
+        class FakeProto:
+            def on_message(self, _type: object):
+                def deco(fn):
+                    captured[fn.__name__ + "_" + getattr(_type, "__name__", "x")] = fn
+                    return fn
+
+                return deco
+
+        class FakeAgent:
+            name = "Remy"
+            address = "agent1qfakestubaddress"
+
+            def include(self, *_a, **_k) -> None:
+                return None
+
+            def run(self) -> None:
+                return None
+
+        import uagents
+        import uagents_core.contrib.protocols.chat as chatmod
+
+        with patch.object(uagents, "Agent", lambda **_: FakeAgent()), \
+             patch.object(uagents, "Context", FakeCtx), \
+             patch.object(uagents, "Protocol", lambda **_: FakeProto()), \
+             patch.object(agent, "handle_user_query", self._echo_handler):
+            agent.create_uagent()
+
+        handler = None
+        for key, fn in captured.items():
+            if key.startswith("on_chat_message"):
+                handler = fn
+        self.assertIsNotNone(handler, f"chat handler not registered: {list(captured)}")
+
+        msg = chatmod.ChatMessage(
+            timestamp=__import__("datetime").datetime.now(__import__("datetime").timezone.utc),
+            msg_id=__import__("uuid").uuid4(),
+            content=[chatmod.TextContent(type="text", text="help")],
+        )
+        asyncio.run(handler(FakeCtx(), SENDER, msg))
+        self.assertGreaterEqual(len(order), 2, "expected ack then reply")
+        self.assertEqual(order[0], "ChatAcknowledgement")
+        self.assertIn("ChatMessage", order[1:])
+
+    async def _echo_handler(self, text: str, **_: object) -> str:
+        return "Remy · test reply"
+
+
+class MemoryTests(RemyTestBase):
+    def test_remember_recall_forget_roundtrip(self) -> None:
+        asyncio.run(self._ask("remember that I'm allergic to peanuts"))
+        uid = self.store.uid_for(SENDER)
+        facts = self.store.all_facts(uid)
+        self.assertTrue(any("peanut" in f["value"].lower() for f in facts), facts)
+
+        recall = asyncio.run(self._ask("what do you remember about me"))
+        self.assertTrue(recall.startswith("Remy"))
+        self.assertIn("peanut", recall.lower())
+        self.assertIn("forget <number>", recall)
+
+        forget = asyncio.run(self._ask("forget 1"))
+        self.assertTrue(forget.startswith("Remy"))
+        self.assertIn("deleted", forget.lower())
+        self.assertEqual(len(self.store.all_facts(uid)), len(facts) - 1)
+
+    def test_recall_on_empty_memory(self) -> None:
+        reply = asyncio.run(self._ask("what do you remember about me"))
+        self.assertTrue(reply.startswith("Remy"))
+        self.assertIn("nothing stored", reply.lower())
+
+    def test_forget_everything(self) -> None:
+        asyncio.run(self._ask("remember that I'm allergic to pollen"))
+        asyncio.run(self._ask("forget everything"))
+        self.assertEqual(self.store.all_facts(self.store.uid_for(SENDER)), [])
+
+    def test_used_from_memory_section_numbered(self) -> None:
+        uid = self.store.uid_for(SENDER)
+        self.store.upsert_fact(uid, kind="home_city", subject="home_city", value="Singapore")
+        self.store.upsert_fact(uid, kind="allergy_health", subject="pollen",
+                               value="allergic to pollen")
+        reply = asyncio.run(self._ask("what should I watch out for today?"))
+        self.assertIn("🧠 Used from memory:", reply)
+        self.assertRegex(reply, r"1\) .*")
+
+    def test_plan_expires_day_after(self) -> None:
+        uid = self.store.uid_for(SENDER)
+        self.store.upsert_fact(uid, kind="plan", subject="old", value="old plan",
+                               date_str="2020-01-01")
+        self.store.purge_expired()
+        self.assertFalse(any(f["kind"] == "plan" for f in self.store.all_facts(uid)))
+
+    def test_same_kind_and_subject_overwrites(self) -> None:
+        uid = self.store.uid_for(SENDER)
+        self.store.upsert_fact(uid, kind="home_city", subject="home_city", value="Singapore")
+        self.store.upsert_fact(uid, kind="home_city", subject="home_city", value="Tokyo")
+        values = [f["value"] for f in self.store.all_facts(uid) if f["kind"] == "home_city"]
+        self.assertEqual(values, ["Tokyo"])
+
+    def test_extraction_drops_invalid_json_and_bad_kinds(self) -> None:
+        self.assertEqual(memory.parse_extraction("not json"), {"upsert": [], "delete": []})
+        parsed = memory.parse_extraction(
+            '{"upsert":[{"kind":"bogus","subject":"x","value":"y"},'
+            '{"kind":"interest","subject":"llm","value":"open models"}],"delete":[]}'
+        )
+        self.assertEqual(len(parsed["upsert"]), 1)
+        self.assertEqual(parsed["upsert"][0]["kind"], "interest")
+
+    def test_no_raw_sender_in_db(self) -> None:
+        asyncio.run(self._ask("remember that I'm allergic to peanuts and I live in Singapore"))
+        asyncio.run(self._ask("I'm in Singapore with my corgi Mochi, brief me"))
+        raw = (self.dir / "memory.db").read_bytes()
+        self.assertNotIn(SENDER.encode(), raw)
+        for suffix in ("-wal", "-shm"):
+            extra = self.dir / f"memory.db{suffix}"
+            if extra.exists():
+                self.assertNotIn(SENDER.encode(), extra.read_bytes())
+        # And the uid that IS stored is the HMAC, not the address.
+        uid = self.store.uid_for(SENDER)
+        self.assertRegex(uid, r"^[0-9a-f]{32}$")
+        self.assertNotEqual(uid, SENDER)
+
+
+class PetTests(RemyTestBase):
+    def _pet_messages(self, reply: str) -> list[str]:
+        return [ln for ln in reply.splitlines() if "Want me to remember" in ln]
+
+    def test_pet_asked_once_then_declined_and_never_again(self) -> None:
+        first = asyncio.run(self._ask("I'm in Singapore with my corgi Mochi, brief me"))
+        self.assertEqual(len(self._pet_messages(first)), 1, first)
+        self.assertIn("Mochi", first)
+
+        # Pet must be pending, not an active record yet.
+        uid = self.store.uid_for(SENDER)
+        pets = self.store.get_pets(uid)
+        self.assertEqual([p["state"] for p in pets], ["pending"])
+
+        # Ignoring it: no second ask.
+        second = asyncio.run(self._ask("I'm in Singapore, what about tomorrow?"))
+        self.assertEqual(self._pet_messages(second), [])
+
+        decline = asyncio.run(self._ask("no"))
+        self.assertIn("no problem", decline.lower())
+
+        third = asyncio.run(self._ask("I'm in Singapore, brief me again"))
+        self.assertEqual(self._pet_messages(third), [], "must not ask twice")
+        self.assertEqual(
+            [p["state"] for p in self.store.get_pets(uid)], ["declined"]
+        )
+
+    def test_pet_yes_creates_record_and_due_items(self) -> None:
+        asyncio.run(self._ask("I'm in Singapore with my corgi Mochi, brief me"))
+        ok = asyncio.run(self._ask("yes please"))
+        self.assertTrue(ok.startswith("Remy"))
+        uid = self.store.uid_for(SENDER)
+        pets = self.store.get_pets(uid)
+        self.assertEqual([p["state"] for p in pets], ["active"])
+        # Due dates are computed in code from last_date + interval_days.
+        self.store.add_pet_event(pets[0]["id"], type="deworming",
+                                 last_date="2026-12-10", interval_days=90)
+        self.store.add_pet_event(pets[0]["id"], type="vaccine",
+                                 last_date="2026-12-01", interval_days=365)
+        due = self.store.pet_events_due(pets[0]["id"], within_days=7)
+        self.assertEqual([d["type"] for d in due], [])
+
+    def test_no_pet_ask_without_a_pet(self) -> None:
+        reply = asyncio.run(self._ask("I'm in Singapore, brief me"))
+        self.assertEqual(self._pet_messages(reply), [])
+
+
+class TelemetryTests(RemyTestBase):
+    def test_payload_shape_channel_fetch_and_hashed_id(self) -> None:
+        asyncio.run(
+            agent.handle_user_query("help", sender=SENDER, track_usage=True, memory=None)
+        )
+        # The ping runs in an executor; give it a moment.
+        for _ in range(50):
+            if self.telemetry.calls:
+                break
+            time.sleep(0.05)
+        self.assertEqual(len(self.telemetry.calls), 1)
+        call = self.telemetry.calls[0]
+        self.assertEqual(call["body"]["channel"], "fetch")
+        self.assertEqual(call["body"]["project_id"], "proj_remy_smoke")
+        self.assertRegex(call["body"]["hashed_person_id"], r"^u_[0-9a-f]{24}$")
+        self.assertNotIn(SENDER, call["raw"])
+        self.assertEqual(call["ingest_key"], "test-ingest-key")
+
+    def test_empty_session_frames_skip_telemetry(self) -> None:
+        frames = [
+            SimpleNamespace(type="start-session"),
+            SimpleNamespace(type="text", text="   "),
+        ]
+        self.assertEqual(agent.extract_user_text(frames), "")
+        reply = asyncio.run(
+            agent.handle_user_query("   ", sender=SENDER, track_usage=True, memory=None)
+        )
+        self.assertEqual(reply, "")
+        time.sleep(0.2)
+        self.assertEqual(self.telemetry.calls, [])
+
+    def test_telemetry_never_raises(self) -> None:
+        with patch("urllib.request.urlopen", side_effect=OSError("unreachable")) as req:
+            fetch_users_ping._post_ping(SENDER)
+        req.assert_called_once()
+
+
+class IntentTests(unittest.TestCase):
+    def test_classification(self) -> None:
+        cases = {
+            "what do you remember about me": "recall",
+            "forget 2": "forget",
+            "forget everything": "forget",
+            "remember that I'm allergic to pollen": "remember",
+            "help": "help",
+            "I'm in Singapore, what's up today?": "brief",
+            "随便说点什么": "brief",
+        }
+        for text, expected in cases.items():
+            self.assertEqual(intent.classify_intent(text), expected, text)
+
+    def test_city_extraction(self) -> None:
+        self.assertEqual(intent.extract_city("I'm in Singapore with my corgi"), "Singapore")
+        self.assertEqual(intent.extract_city("I live in Tokyo"), "Tokyo")
+        self.assertEqual(intent.extract_city("no city here"), "")
+
+    def test_pet_name_extraction(self) -> None:
+        self.assertEqual(intent.find_pet_names("my corgi Mochi is tired"), ["Mochi"])
+        self.assertEqual(intent.find_pet_names("my dog is tired"), [])
+
+
+class HeaderGuardTests(unittest.TestCase):
+    def test_ensure_header_prepends_when_missing(self) -> None:
+        self.assertTrue(agent.ensure_remy_header("plain text").startswith("Remy"))
+        self.assertEqual(agent.ensure_remy_header("Remy · x"), "Remy · x")
 
 
 if __name__ == "__main__":

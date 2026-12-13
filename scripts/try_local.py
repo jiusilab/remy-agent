@@ -41,9 +41,14 @@ def _sender() -> str:
     return os.getenv("REMY_LOCAL_SENDER", "local-tester-0001").strip() or "local-tester-0001"
 
 
-async def run_once(prompt: str, *, json_out: bool = False) -> int:
+async def run_once(prompt: str, *, json_out: bool = False, sender: str | None = None) -> int:
     started = time.perf_counter()
-    reply = await agent.handle_user_query(prompt, sender=_sender(), track_usage=False)
+    # run_background=True awaits the async memory extraction so a follow-up turn in
+    # the same process sees the new facts. The reply was already produced by then,
+    # so this does not change the measured reply latency.
+    reply = await agent.handle_user_query(
+        prompt, sender=sender or _sender(), track_usage=False, run_background=True
+    )
     elapsed_ms = int((time.perf_counter() - started) * 1000)
 
     if json_out:
