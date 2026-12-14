@@ -27,15 +27,32 @@ Remy · Daily brief for Singapore, Sun 13 Dec
 - Last trains extended past 1am on Christmas Eve ([Newswav](https://...))
 - Two new TEL/DTL stations open 26 Dec ([LTA](https://...))
 Tell me the topics you follow and I'll tailor this section for you.
-🧠 Used from memory:
-   1) home city: Singapore
-   2) health: allergic to pollen
+🧠 Used from memory: 1) home city: Singapore · 2) health: allergic to pollen
 
-`deepseek-ai/DeepSeek-V4.1-Flash-1017-fast | 1809 ms | 158.1 tok/s | 2024 tokens`
+`⚡ Nebius · deepseek-ai/DeepSeek-V4.1-Flash-1017-fast · 1809 ms · 158.1 tok/s · 2024 tokens`
 ```
 
 The last line is a **real usage badge**, not decoration: model id, wall-clock latency,
 output tokens/sec and total tokens all come from the Nebius response for *that* reply.
+
+### What ASI:One adds to your message
+
+ASI:One does not always deliver the bare text you typed: it prefixes the agent mention
+(`@remy-brief`) and can append context it knows about you, typically a coarse location
+derived from your IP. Remy splits every inbound turn (`agent/inbound.py`):
+
+- **the user's own words** — drive intent, city, pets and *every* memory write;
+- **platform context** — used for this one brief only and **never saved**.
+
+City priority: city in your current message → city you told Remy earlier → ASI:One
+location → ask. When the city came from ASI:One, the brief still arrives immediately and
+ends with one soft line: *"Using Los Angeles from your ASI:One location — tell me if
+you're somewhere else."* `I'm in X` updates this brief (saved as *current city*),
+`I live in X` updates your **home city**.
+
+Parsing assumptions are documented in [`docs/STATUS.md`](docs/STATUS.md); run with
+`REMY_DEBUG_INBOUND=1` to see (lengths and labels only — never message text) how a real
+sample is being split.
 If the model is unavailable the badge says `fallback` and the brief is built from the raw
 tool data in code, so you still get a useful, linked answer.
 
@@ -73,6 +90,7 @@ template fallback rather than silence.
 | `agent/pipeline.py` | Intent routing, parallel tool fan-out, prompt building, template fallback |
 | `agent/tools.py` | Open-Meteo (geocoding + hourly forecast) and Tavily search, direct, 5 s each |
 | `agent/intent.py` | Rule-based intent + city/pet-name extraction (zero LLM on the hot path) |
+| `agent/inbound.py` | Splits the ASI:One turn into user words vs. platform-supplied context |
 | `agent/llm_client.py` | Async Nebius client, proxy handling, badge from real usage |
 | `agent/memory.py` | SQLite memory: facts, pets, pet events, turns, HMAC user keys |
 | `agent/extract.py` | Background JSON fact extraction (`{"upsert": [...], "delete": [...]}`) |
@@ -99,9 +117,11 @@ Every reply's first line starts with `Remy`.
 - The database is keyed by `uid = HMAC-SHA256(MEMORY_KEY, sender_address)`. **The raw
   Agentverse address is never written to disk.** With no `MEMORY_KEY` in the environment,
   one is generated into `data/memory.key` with mode `600`.
-- Facts are `home_city`, `plan`, `allergy_health`, `preference`, `interest`, `person`,
-  `routine`, `pet`. A new fact with the same kind+subject overwrites the old one; a `plan`
-  expires the day after its date.
+- Facts are `home_city`, `current_city`, `plan`, `allergy_health`, `preference`, `interest`,
+  `person`, `routine`, `pet`. A new fact with the same kind+subject overwrites the old one;
+  a `plan` expires the day after its date.
+- **A location ASI:One supplies is never stored.** Only your own words save a city, and a
+  city is only saved as *home* when you say it is home.
 - Recall is pure code, not an LLM: at most 8 facts (today/tomorrow plans, home city,
   allergies, birthdays within 7 days, relevant interests) go into the prompt and are shown
   back under `🧠 Used from memory:`.
@@ -165,6 +185,8 @@ cd agent && /opt/remy/.venv/bin/python agent.py
 | `TAVILY_API_KEY` | yes | search |
 | `MEMORY_KEY` | no | HMAC key for user ids; generated if absent |
 | `REMY_DATA_DIR` | no | data directory, default `data/` |
+| `REMY_DEBUG_INBOUND` | no | `1` = DEBUG-log how each inbound turn was split (lengths + labels only) |
+| `REMY_DEBUG_INBOUND_TEXT` | no | `1` with the above = also append raw turns to `data/inbound-debug.log` (0600, gitignored) |
 | `MS_PROJECT_ID`, `MS_INGEST_KEY`, `MS_USERS_ENDPOINT` | no | Shipmas telemetry |
 
 ## Known limitations (v1)

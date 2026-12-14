@@ -73,9 +73,22 @@ _CITY_PATTERNS = (
     r"\bi(?:'m| am) in ([A-Z][A-Za-z\u00C0-\u024F.'\- ]{1,40})",
     r"\bi live in ([A-Z][A-Za-z\u00C0-\u024F.'\- ]{1,40})",
     r"\bi(?:'m| am) (?:based|staying|visiting|moving) in ([A-Z][A-Za-z\u00C0-\u024F.'\- ]{1,40})",
+    r"\bi(?:'m| am) (?:staying|visiting|moving) to ([A-Z][A-Za-z\u00C0-\u024F.'\- ]{1,40})",
     r"\bhere in ([A-Z][A-Za-z\u00C0-\u024F.'\- ]{1,40})",
     r"\bin ([A-Z][A-Za-z\u00C0-\u024F.'\- ]{1,40}) (?:today|this week|right now)\b",
     r"我在([\u4e00-\u9fffA-Za-z ]{2,20})",
+)
+
+# "I live in X" / "I moved to X" / "my home city is X": a home statement.
+# "I'm in X" / "I'm visiting X" is only where the user is RIGHT NOW.
+HOME_CITY_PATTERNS = (
+    r"\bi live in ([A-Z][A-Za-z\u00C0-\u024F.'\- ]{1,40})",
+    r"\bi(?:'m| am) based in ([A-Z][A-Za-z\u00C0-\u024F.'\- ]{1,40})",
+    r"\bi(?:'ve| have) moved to ([A-Z][A-Za-z\u00C0-\u024F.'\- ]{1,40})",
+    r"\bi moved to ([A-Z][A-Za-z\u00C0-\u024F.'\- ]{1,40})",
+    r"\bmy (?:home|home city|hometown) (?:city )?is ([A-Z][A-Za-z\u00C0-\u024F.'\- ]{1,40})",
+    r"我住在([\u4e00-\u9fffA-Za-z ]{2,20})",
+    r"我家在([\u4e00-\u9fffA-Za-z ]{2,20})",
 )
 
 _CITY_STOPWORDS = {
@@ -117,12 +130,9 @@ def classify_intent(text: str) -> str:
     return INTENT_BRIEF
 
 
-def extract_city(text: str) -> str:
-    """Best-effort city string from the raw message; '' when none found."""
-    t = (text or "").strip()
-    if not t:
-        return ""
-    for pat in _CITY_PATTERNS:
+def _capture_city(t: str, patterns: tuple[str, ...]) -> str:
+    """First valid city captured by `patterns`, '' when none."""
+    for pat in patterns:
         m = re.search(pat, t, re.IGNORECASE)
         if not m:
             continue
@@ -134,6 +144,33 @@ def extract_city(text: str) -> str:
             continue
         return cand
     return ""
+
+
+def extract_city(text: str) -> str:
+    """Best-effort city string from the raw message; '' when none found."""
+    t = (text or "").strip()
+    return _capture_city(t, _CITY_PATTERNS) if t else ""
+
+
+def extract_city_intent(text: str) -> tuple[str, str]:
+    """
+    (city, kind) where kind is 'home' ("I live in X"), 'current' ("I'm in X")
+    or '' when the message names no city.
+
+    City priority (live bug, 2026-12-14): the user's own words always beat the
+    remembered city, which beats a platform-supplied location. Only 'home'
+    statements update the saved home city; 'current' is for this brief only.
+    """
+    t = (text or "").strip()
+    if not t:
+        return "", ""
+    home = _capture_city(t, HOME_CITY_PATTERNS)
+    if home:
+        return home, "home"
+    current = _capture_city(t, _CITY_PATTERNS)
+    if current:
+        return current, "current"
+    return "", ""
 
 
 def mentions_pet(text: str) -> bool:

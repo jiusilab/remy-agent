@@ -210,16 +210,16 @@ async def complete(
 
 def format_badge(result: dict[str, Any] | None, *, fallback_note: str = "") -> str:
     """
-    Real-numbers badge, TASK.md #6:
-        model | <latency> ms | <tok/s> tok/s | <total> tokens
+    Real-numbers badge, TASK.md #6, as ONE small footer line at the very end:
+        ⚡ Nebius · <model> · <latency> ms · <tok/s> tok/s · <total> tokens
     Falls back to 'fallback' wording when no LLM response backed the reply.
     """
     if not result or not result.get("ok"):
         model = (result or {}).get("model") or "unconfigured"
-        return f"\n\n`fallback · {model} · no live model response`"
+        return f"\n\n`⚡ Nebius · {model} · fallback · no live model response`"
     badge = (
-        f"{result['model']} | {result['latency_ms']} ms | "
-        f"{result['tok_per_s']} tok/s | {result['total_tokens']} tokens"
+        f"⚡ Nebius · {result['model']} · {result['latency_ms']} ms · "
+        f"{result['tok_per_s']} tok/s · {result['total_tokens']} tokens"
     )
     if fallback_note:
         badge += f" · {fallback_note}"

@@ -35,6 +35,7 @@ from unittest.mock import patch
 
 import freshness
 import agent
+import inbound
 import extract
 import fetch_users_ping
 import intent
@@ -239,8 +240,10 @@ class ReplyShapeTests(RemyTestBase):
         reply = asyncio.run(self._ask("I'm in Singapore, what's up today?"))
         first = reply.splitlines()[0]
         self.assertTrue(first.startswith("Remy"), first)
-        # Badge: model | ms | tok/s | tokens, from the fake response usage.
-        self.assertIn("test-model | 1200 ms | 208.3 tok/s | 1750 tokens", reply)
+        # Badge: ONE footer line, model · ms · tok/s · tokens, from the fake usage.
+        self.assertIn("test-model · 1200 ms · 208.3 tok/s · 1750 tokens", reply)
+        self.assertEqual(reply.rstrip().splitlines()[-1].strip("`").split("·")[0].strip(),
+                         "⚡ Nebius")
         self.assertIn("🌤 Weather:", reply)
         self.assertIn("📍 Nearby:", reply)
         self.assertIn("https://example.com/market", reply)
@@ -736,6 +739,204 @@ class TopicsLabelTests(RemyTestBase):
         self.assertIn("topics you follow", prompt)
 
 
+# --------------------------------------------------------------------------
+# Inbound parsing + city priority (live bug, ASI:One 2026-12-14 13:34 CST)
+# --------------------------------------------------------------------------
+LA_TAIL = "\nUser location: Los Angeles, California"
+
+
+def ask_sync(test: "RemyTestBase", text: str, **kwargs) -> str:
+    return asyncio.run(test._ask(text, **kwargs))
+
+
+class InboundParseTests(unittest.TestCase):
+    """Robustness of the splitter against the patterns ASI:One is assumed to use."""
+
+    def check(self, raw: str, user: str, city: str) -> None:
+        parsed = inbound.parse_inbound(raw)
+        self.assertEqual(parsed.user_text, user, raw)
+        self.assertEqual(parsed.platform_city, city, raw)
+
+    def test_mention_is_stripped(self) -> None:
+        self.check("@remy-brief I'm in Singapore", "I'm in Singapore", "")
+        self.check("@Remy what's today like?", "what's today like?", "")
+        self.check("@remy_brief help", "help", "")
+
+    def test_user_location_line(self) -> None:
+        self.check("@remy-brief I'm in Singapore" + LA_TAIL, "I'm in Singapore", "Los Angeles")
+        self.check("I'm in Singapore\nLocation: Los Angeles, United States",
+                   "I'm in Singapore", "Los Angeles")
+
+    def test_inline_bracketed_context(self) -> None:
+        self.check(
+            "@remy-brief I'm in Singapore [Context: User location: Los Angeles, "
+            "United States | Timezone: America/Los_Angeles]",
+            "I'm in Singapore",
+            "Los Angeles",
+        )
+
+    def test_context_json(self) -> None:
+        self.check(
+            '@remy-brief brief me\nContext: {"location": "Los Angeles", "lat": 34.05}',
+            "brief me",
+            "Los Angeles",
+        )
+        self.check(
+            'hello\n```json\n{"user": {"city": "Los Angeles"}}\n```',
+            "hello",
+            "Los Angeles",
+        )
+        # A JSON blob with no location key is not metadata: leave it alone.
+        self.check('I said {"count": 2}', 'I said {"count": 2}', "")
+
+    def test_footer_bracket_and_wrapper_forms(self) -> None:
+        self.check("> Your location: Los Angeles, California (approximate, from IP)",
+                   "", "Los Angeles")
+        self.check(
+            "brief me\nThe following user context is provided for you:\n"
+            "City: Los Angeles\nTimezone: America/Los_Angeles",
+            "brief me",
+            "Los Angeles",
+        )
+
+    def test_unknown_location_is_not_a_city(self) -> None:
+        self.check("brief me\nUser location: unknown", "brief me", "")
+        self.check("brief me\nUser location: 34.05, -118.24", "brief me", "")
+
+    def test_plain_text_is_untouched(self) -> None:
+        for text in (
+            "what should I watch out for today?",
+            "I'm in Singapore with my corgi Mochi",
+            "You are in Singapore, right?",
+            "你好，我在新加坡",
+        ):
+            self.check(text, text, "")
+
+    def test_debug_log_is_off_by_default_and_text_never_logged(self) -> None:
+        parsed = inbound.parse_inbound("hi" + LA_TAIL)
+        with patch.dict(os.environ, {"REMY_DEBUG_INBOUND": ""}):
+            with self.assertNoLogs("remy.inbound", level="DEBUG"):
+                inbound.log_inbound("hi" + LA_TAIL, parsed)
+        with patch.dict(os.environ, {"REMY_DEBUG_INBOUND": "1"}):
+            with self.assertLogs("remy.inbound", level="DEBUG") as captured:
+                inbound.log_inbound("hi" + LA_TAIL, parsed)
+        joined = "\n".join(captured.output)
+        self.assertIn("platform_city='Los'", joined)
+        # Privacy: no message text and no full city in the log line.
+        self.assertNotIn("Los Angeles", joined)
+        self.assertNotIn(LA_TAIL.strip(), joined)
+
+
+class CityPriorityTests(RemyTestBase):
+    def test_platform_location_used_with_soft_line_and_never_saved(self) -> None:
+        reply = ask_sync(self, "@remy-brief what's today like?" + LA_TAIL)
+        self.assertTrue(reply.startswith("Remy"))
+        self.assertIn("Daily brief for Los Angeles", reply)
+        self.assertIn("Using Los Angeles from your ASI:One location", reply)
+        # The soft line sits at the end, just above the badge.
+        lines = [ln for ln in reply.strip().splitlines() if ln.strip()]
+        self.assertIn("ASI:One location", lines[-2])
+        self.assertIn("⚡ Nebius", lines[-1])
+        # Never memory: no home_city, no current_city, nothing from platform.
+        facts = self.store.all_facts(self.store.uid_for(SENDER))
+        self.assertEqual([f for f in facts if f["kind"].endswith("_city")], [])
+
+    def test_user_stated_city_beats_memory_and_platform(self) -> None:
+        uid = self.store.uid_for(SENDER)
+        self.store.upsert_fact(uid, kind="home_city", subject="home_city", value="Tokyo")
+        reply = ask_sync(self, "@remy-brief I'm in Singapore" + LA_TAIL)
+        self.assertIn("Daily brief for Singapore", reply)
+        self.assertNotIn("Los Angeles", reply)
+        self.assertNotIn("Tokyo", reply)
+        self.assertNotIn("ASI:One location", reply, "no soft line for a user-stated city")
+        # "I'm in X" is a current location, not a home city.
+        kinds = {f["kind"]: f["value"] for f in self.store.all_facts(uid)}
+        self.assertEqual(kinds.get("home_city"), "Tokyo")
+        self.assertEqual(kinds.get("current_city"), "Singapore")
+
+    def test_user_home_statement_updates_home_city(self) -> None:
+        uid = self.store.uid_for(SENDER)
+        ask_sync(self, "@remy-brief I live in Singapore" + LA_TAIL)
+        kinds = {f["kind"]: f["value"] for f in self.store.all_facts(uid)}
+        self.assertEqual(kinds.get("home_city"), "Singapore")
+        self.assertNotIn("Los Angeles", " ".join(kinds.values()))
+
+    def test_remembered_city_beats_platform_location(self) -> None:
+        uid = self.store.uid_for(SENDER)
+        self.store.upsert_fact(uid, kind="home_city", subject="home_city", value="Singapore")
+        reply = ask_sync(self, "@remy-brief what's today like?" + LA_TAIL)
+        self.assertIn("Daily brief for Singapore", reply)
+        self.assertNotIn("ASI:One location", reply)
+
+    def test_no_city_anywhere_gets_a_short_warm_ask(self) -> None:
+        reply = ask_sync(self, "@remy-brief what should I watch out for today?")
+        self.assertTrue(reply.startswith("Remy"))
+        self.assertIn("which city are you in?", reply)
+        first = reply.splitlines()[0]
+        self.assertNotIn("I need a city first", first)
+        self.assertLess(len(reply), 300)
+        self.assertEqual(self.store.all_facts(self.store.uid_for(SENDER)), [])
+
+    def test_extractor_never_sees_platform_text(self) -> None:
+        seen: list[str] = []
+
+        async def capture(*args, **kwargs):
+            return fake_llm_ok()
+
+        orig = extract.extract_and_store
+
+        async def spy(store, uid, user_text, reply_text):
+            seen.append(user_text)
+            return {"written": 0, "deleted": 0}
+
+        with patch.object(agent, "_run_extraction", lambda queue: _run(queue, spy)):
+            ask_sync(self, "@remy-brief I'm in Singapore" + LA_TAIL)
+        self.assertEqual(seen, ["I'm in Singapore"], "platform text reached the extractor")
+
+    def test_lone_platform_block_does_not_become_a_stored_city(self) -> None:
+        """A turn that is ONLY platform metadata must not add a city fact."""
+        reply = ask_sync(self, "@remy-brief" + LA_TAIL.replace("\n", " · "))
+        self.assertTrue(reply.startswith("Remy"))
+        facts = self.store.all_facts(self.store.uid_for(SENDER))
+        self.assertEqual([f for f in facts if f["kind"].endswith("_city")], [], facts)
+
+    def test_extraction_guard_drops_city_the_user_never_said(self) -> None:
+        # The model echoes the city from the brief it just wrote (platform town).
+        parsed = {
+            "upsert": [
+                {"kind": "current_city", "subject": "", "value": "Los Angeles"},
+                {"kind": "home_city", "subject": "", "value": "Los Angeles"},
+                {"kind": "current_city", "subject": "", "value": "Singapore"},
+                {"kind": "home_city", "subject": "", "value": "Singapore, Singapore"},
+                {"kind": "interest", "subject": "f1", "value": "F1 racing"},
+            ],
+            "delete": [],
+        }
+        kept = extract.drop_unstated_cities(parsed, "I'm in Singapore")
+        kinds = [(i["kind"], i["value"]) for i in kept["upsert"]]
+        self.assertIn(("current_city", "Singapore"), kinds)
+        self.assertIn(("home_city", "Singapore, Singapore"), kinds)
+        self.assertIn(("interest", "F1 racing"), kinds)
+        self.assertNotIn(("current_city", "Los Angeles"), kinds)
+        self.assertNotIn(("home_city", "Los Angeles"), kinds)
+
+    def test_memory_line_is_compact_above_badge(self) -> None:
+        uid = self.store.uid_for(SENDER)
+        self.store.upsert_fact(uid, kind="home_city", subject="home_city", value="Singapore")
+        self.store.upsert_fact(uid, kind="interest", subject="f1", value="F1 racing")
+        reply = ask_sync(self, "what should I watch out for today?")
+        lines = [ln for ln in reply.strip().splitlines() if ln.strip()]
+        self.assertIn("🧠 Used from memory:", lines[-2])
+        self.assertIn("1) home city: Singapore", lines[-2])
+        self.assertIn("2) interest: F1 racing", lines[-2])
+        self.assertIn("⚡ Nebius · ", lines[-1])
+
+
+async def _run(queue, spy):
+    for store, uid, user_text, reply in queue:
+        await spy(store, uid, user_text, reply)
+
+
 class IntentTests(unittest.TestCase):
     def test_classification(self) -> None:
         cases = {
@@ -754,6 +955,13 @@ class IntentTests(unittest.TestCase):
         self.assertEqual(intent.extract_city("I'm in Singapore with my corgi"), "Singapore")
         self.assertEqual(intent.extract_city("I live in Tokyo"), "Tokyo")
         self.assertEqual(intent.extract_city("no city here"), "")
+
+    def test_city_intent_splits_home_from_current(self) -> None:
+        self.assertEqual(intent.extract_city_intent("I'm in Singapore"), ("Singapore", "current"))
+        self.assertEqual(intent.extract_city_intent("I live in Tokyo"), ("Tokyo", "home"))
+        self.assertEqual(intent.extract_city_intent("I'm based in Lisbon"), ("Lisbon", "home"))
+        self.assertEqual(intent.extract_city_intent("我住在新加坡"), ("新加坡", "home"))
+        self.assertEqual(intent.extract_city_intent("what's today like?"), ("", ""))
 
     def test_pet_name_extraction(self) -> None:
         self.assertEqual(intent.find_pet_names("my corgi Mochi is tired"), ["Mochi"])

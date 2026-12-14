@@ -38,6 +38,10 @@ LOGGER = logging.getLogger("remy.memory")
 
 KINDS = (
     "home_city",
+    # Where the user said they are ("I'm in Singapore") without saying it is
+    # home. Ranked BELOW home_city and the current message when picking a city,
+    # and never displayed as "home city" (live bug, 2026-12-14).
+    "current_city",
     "plan",
     "allergy_health",
     "preference",
@@ -329,6 +333,7 @@ class MemoryStore:
 
         take(lambda f: f["kind"] == "plan" and _is_today_or_tomorrow(f, today), 4)
         take(lambda f: f["kind"] == "home_city", 1)
+        take(lambda f: f["kind"] == "current_city", 1)
         take(lambda f: f["kind"] == "allergy_health", 3)
         take(lambda f: f["kind"] == "person" and _birthday_within(f, today, 7), 2)
         topic_words = {w.lower() for t in topics for w in re.split(r"\W+", t) if len(w) > 2}
@@ -607,6 +612,7 @@ def describe_fact(fact: dict[str, Any]) -> str:
         when = f" ({d.strftime('%a %d %b')})"
     label = {
         "home_city": "home city",
+        "current_city": "current city",
         "plan": "plan",
         "allergy_health": "health",
         "preference": "preference",

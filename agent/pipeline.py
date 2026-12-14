@@ -30,6 +30,7 @@ from freshness import (
     TOPIC_TIME_RANGE,
     filter_fresh,
 )
+from inbound import Inbound, log_inbound, parse_inbound
 from intent import (
     INTENT_BRIEF,
     INTENT_FORGET,
@@ -37,7 +38,7 @@ from intent import (
     INTENT_RECALL,
     INTENT_REMEMBER,
     classify_intent,
-    extract_city,
+    extract_city_intent,
 )
 from llm_client import complete, format_badge
 from tools import fetch_weather, geocode_city, tavily_search
@@ -427,9 +428,8 @@ def build_template_brief(
         lines.append(f"🐾 Pet: {pet_line}")
 
     if memory_facts:
-        lines.append("🧠 Used from memory:")
-        for idx, fact in enumerate(memory_facts[:8], start=1):
-            lines.append(f"   {idx}) {fact}")
+        items = " · ".join(f"{i}) {f}" for i, f in enumerate(memory_facts[:8], 1))
+        lines.append(f"🧠 Used from memory: {items}")
 
     return "\n".join(lines)
 
@@ -459,10 +459,11 @@ def help_text() -> str:
 
 
 def _city_prompt() -> str:
+    """Warm, one-line ask. Only used when NO source has a city (live bug fix)."""
     return (
-        "Remy · I need a city first.\n"
-        "Tell me where you are, e.g. \"I'm in Singapore\", and I'll pull today's "
-        "weather, nearby events and news into one short brief."
+        "Remy · happy to help — which city are you in? "
+        "Say something like \"I'm in Singapore\" and I'll pull today's weather, "
+        "what's on nearby and a bit of news."
     )
 
 
@@ -551,11 +552,18 @@ def render_remember(store: Any, uid: str, user_text: str, *, today: date | None 
                                         value=f"allergic to {subject}", source_len=len(text)):
             written.append(f"allergy: {subject}")
 
-    city = extract_city(body)
+    # City: only the user's own words can save a home city, and only when phrased
+    # as home ("I live in X"). "Remember I'm in Singapore" is a current location.
+    city, city_kind = extract_city_intent(body)
     if city:
-        if store.upsert_fact(uid, kind="home_city", subject="home_city",
-                             value=city, source_len=len(text)):
-            written.append(f"home city: {city}")
+        if city_kind == "home":
+            if store.upsert_fact(uid, kind="home_city", subject="home_city",
+                                 value=city, source_len=len(text)):
+                written.append(f"home city: {city}")
+        else:
+            if store.upsert_fact(uid, kind="current_city", subject="current_city",
+                                 value=city, source_len=len(text)):
+                written.append(f"current city: {city} (say \"I live in {city}\" to make it home)")
 
     if not written:
         return (
@@ -568,6 +576,50 @@ def render_remember(store: Any, uid: str, user_text: str, *, today: date | None 
     return "\n".join(lines)
 
 
+CITY_FROM_MESSAGE_CURRENT = "message_current"
+CITY_FROM_MESSAGE_HOME = "message_home"
+CITY_FROM_MEMORY = "memory"
+CITY_FROM_PLATFORM = "platform"
+
+
+def resolve_city(
+    user_text: str,
+    *,
+    memory_city: str = "",
+    platform_city: str = "",
+) -> tuple[str, str]:
+    """
+    City priority (live bug 2026-12-14, TASK fix #2):
+
+      1. city in the user's own current message
+      2. city remembered from the user's own earlier words
+      3. platform-supplied location (ASI:One metadata) - used, never saved
+      4. nothing -> ask
+
+    Returns (city, source) with source one of the CITY_FROM_* constants or ''.
+    """
+    city, kind = extract_city_intent(user_text)
+    if city:
+        return city, (CITY_FROM_MESSAGE_HOME if kind == "home" else CITY_FROM_MESSAGE_CURRENT)
+    if memory_city:
+        return memory_city, CITY_FROM_MEMORY
+    if platform_city:
+        return platform_city, CITY_FROM_PLATFORM
+    return "", ""
+
+
+def platform_notice(city: str, source: str) -> str:
+    """
+    One short soft line when the city came from platform context (never from the
+    user). Saves the whole "I need a city first" round trip.
+    """
+    if source != CITY_FROM_PLATFORM or not city:
+        return ""
+    return (
+        f"Using {city} from your ASI:One location — tell me if you're somewhere else."
+    )
+
+
 async def handle_brief(
     user_text: str,
     *,
@@ -578,15 +630,21 @@ async def handle_brief(
     pet_known: bool = False,
     pet_names: list[str] | None = None,
     today: date | None = None,
+    platform_city: str = "",
 ) -> dict[str, Any]:
     """
-    Full brief. Returns {reply, llm, elapsed_ms, city, ok_sections, degraded}.
+    Full brief. Returns {reply, llm, elapsed_ms, city, city_source, degraded}.
+
+    `city_hint` is the remembered city (user's own earlier words); `platform_city`
+    is what ASI:One supplied. The user's current message wins over both.
     """
     started = time.perf_counter()
     today = today or date.today()
     memory_facts = memory_facts or []
     pet_names = pet_names or []
-    city_query = city_hint or extract_city(user_text)
+    city_query, city_source = resolve_city(
+        user_text, memory_city=city_hint, platform_city=platform_city
+    )
 
     if not city_query:
         return {
@@ -594,6 +652,7 @@ async def handle_brief(
             "llm": None,
             "elapsed_ms": int((time.perf_counter() - started) * 1000),
             "city": "",
+            "city_source": "",
             "degraded": True,
             "reason": "no_city",
         }
@@ -616,6 +675,7 @@ async def handle_brief(
             "llm": None,
             "elapsed_ms": int((time.perf_counter() - started) * 1000),
             "city": city_query,
+            "city_source": city_source,
             "degraded": True,
             "reason": "geocode_failed",
         }
@@ -626,6 +686,12 @@ async def handle_brief(
             f"- {f}" for f in memory_facts
         )
 
+    platform_note = platform_notice(place.get("name") or city_query, city_source)
+    # The memory line must not contradict the city this brief is about: when the
+    # user just said "I'm in Singapore", a remembered "home city: Tokyo" would
+    # read like a bug. The fact stays in memory, it just is not listed here.
+    shown_memory = _memory_lines_for_brief(memory_lines or [], city_name, city_source)
+
     llm = await complete(
         [{"role": "user", "content": prompt}],
         system_prompt=BRIEF_SYSTEM_PROMPT,
@@ -634,7 +700,6 @@ async def handle_brief(
         timeout_seconds=_float_env("LLM_TIMEOUT_SECONDS", 8.0),
     )
 
-    memory_for_template = memory_lines or []
     if llm.get("ok"):
         body = _drop_partial_tail(llm["text"], llm.get("truncated"))
         body = _restore_links(body, data)
@@ -643,28 +708,28 @@ async def handle_brief(
         body = _repair_header(body, city_name, today)
         if pet_line:
             body = _append_pet_line(body, pet_line)
-        if memory_for_template and "🧠" not in body:
-            body += "\n🧠 Used from memory:\n" + "\n".join(
-                f"   {i}) {f}" for i, f in enumerate(memory_for_template[:8], 1)
-            )
-        badge = format_badge(llm)
-        reply = body + badge
+        if shown_memory and "🧠" not in body:
+            body = _append_memory_line(body, shown_memory)
+        body = _append_platform_notice(body, platform_note)
+        reply = body + format_badge(llm)
         degraded = False
     else:
         body = build_template_brief(
             city=city_name,
             today=today,
             data=data,
-            memory_facts=memory_for_template,
+            memory_facts=shown_memory,
             pet_line=pet_line,
             degraded=True,
         )
+        body = _append_platform_notice(body, platform_note)
         reply = body + format_badge(llm)
         degraded = True
 
     elapsed_ms = int((time.perf_counter() - started) * 1000)
     LOGGER.info(
-        "brief city_ok=%s weather=%s nearby=%s topics=%s llm=%s total=%d ms",
+        "brief city_src=%s city_ok=%s weather=%s nearby=%s topics=%s llm=%s total=%d ms",
+        city_source or "-",
         bool(place.get("ok")),
         bool((data.get("weather") or {}).get("ok")),
         bool((data.get("nearby") or {}).get("ok")),
@@ -677,6 +742,9 @@ async def handle_brief(
         "llm": dict(llm),
         "elapsed_ms": elapsed_ms,
         "city": city_name,
+        "city_source": city_source,
+        "city_query": city_query,
+        "platform_city": platform_city,
         "degraded": degraded,
         "data": data,
     }
@@ -800,6 +868,46 @@ def _append_pet_line(body: str, pet_line: str) -> str:
     return body.rstrip() + f"\n🐾 Pet: {pet_line}"
 
 
+def _memory_lines_for_brief(
+    memory_lines: list[str], city_name: str, city_source: str
+) -> list[str]:
+    """Drop the home/current-city lines when this brief uses a different city."""
+    if city_source not in (CITY_FROM_MESSAGE_CURRENT, CITY_FROM_MESSAGE_HOME, CITY_FROM_PLATFORM):
+        return memory_lines
+    wanted = (city_name or "").strip().lower()
+    out = []
+    for line in memory_lines:
+        low = line.lower()
+        if low.startswith(("home city:", "current city:")) and not low.endswith(wanted):
+            continue
+        out.append(line)
+    return out
+
+
+def _append_memory_line(body: str, memory_lines: list[str]) -> str:
+    """
+    TASK fix #6: the memory list is ONE compact line, directly above the badge:
+        🧠 Used from memory: 1) home city: Singapore · 2) interest: F1
+    Numbers are kept so `forget <n>` still lines up with what the user sees.
+    """
+    if not memory_lines:
+        return body
+    items = " · ".join(f"{i}) {f}" for i, f in enumerate(memory_lines[:8], 1))
+    return body.rstrip() + f"\n🧠 Used from memory: {items}"
+
+
+def _append_platform_notice(body: str, note: str) -> str:
+    """
+    Soft confirmation when the city came from ASI:One metadata (TASK fix #3).
+    Appended AFTER the brief so the user never waits on an extra round trip.
+    """
+    if not note:
+        return body
+    if "ASI:One location" in body:
+        return body
+    return body.rstrip() + f"\n_{note}_"
+
+
 # --------------------------------------------------------------------------
 # Entry point used by agent.py (and scripts/try_local.py)
 # --------------------------------------------------------------------------
@@ -816,20 +924,35 @@ async def run_pipeline(
     `background` collects tasks that must run AFTER the reply is sent (memory
     extraction), so they never count against the SLA.
 
+    `user_text` is the RAW inbound turn exactly as ASI:One delivered it (with the
+    agent mention and any platform metadata). inbound.parse_inbound splits it:
+
+    - the user's own words drive intent, city, pet detection and ALL memory writes
+    - a platform-supplied location is used for this brief only and never saved
+
     Returns {reply, intent, llm, elapsed_ms, ...}. The reply always starts with
     'Remy' and always carries a badge, even on the error path.
     """
-    from intent import find_pet_names, is_affirmative, is_decline, mentions_pet
+    from intent import find_pet_names
     from memory import describe_fact
 
     started = time.perf_counter()
     today = today or date.today()
-    text = (user_text or "").strip()
-    if not text:
+    raw_text = (user_text or "").strip()
+    if not raw_text:
         return {"reply": "", "intent": "", "llm": None, "elapsed_ms": 0}
 
+    inbound: Inbound = parse_inbound(raw_text)
+    log_inbound(raw_text, inbound)
+    # Everything downstream (intent, city, pets, memory) sees the user's words.
+    text = inbound.user_text or raw_text
+
     intent = classify_intent(text)
-    LOGGER.info("intent=%s chars=%d memory=%s", intent, len(text), memory is not None)
+    LOGGER.info(
+        "intent=%s chars=%d raw_chars=%d platform=%s memory=%s",
+        intent, len(text), len(raw_text), bool(inbound.has_platform_context),
+        memory is not None,
+    )
 
     def _done(reply: str, llm: Any = None, **extra: Any) -> dict[str, Any]:
         out = {
@@ -891,6 +1014,13 @@ async def run_pipeline(
             memory_lines = [describe_fact(f) for f in recalled]
             home = next((f for f in recalled if f["kind"] == "home_city"), None)
             city_hint = home["value"] if home else ""
+            if not city_hint:
+                # "I'm in Singapore" last time (no "I live in"): still the user's
+                # own earlier words, so it ranks above the platform location.
+                current = next(
+                    (f for f in store.all_facts(uid) if f["kind"] == "current_city"), None
+                )
+                city_hint = current["value"] if current else ""
             pets = [p for p in store.get_pets(uid) if p.get("state") == "active"]
             pet_known = bool(pets)
             pet_line = _pet_brief_line(store, pets, today)
@@ -907,6 +1037,7 @@ async def run_pipeline(
             pet_known=pet_known,
             pet_names=pet_names,
             today=today,
+            platform_city=inbound.platform_city,
         )
     except Exception as exc:  # noqa: BLE001 - last line of defence
         LOGGER.error("pipeline error: %s", type(exc).__name__)
@@ -923,13 +1054,10 @@ async def run_pipeline(
         result["pet_ask"] = True
     result["reply"] = reply
     if store and result.get("city") and not result.get("degraded"):
-        # A city the user gave in passing becomes their home city for next time.
-        try:
-            store.upsert_fact(uid, kind="home_city", subject="home_city",
-                              value=result["city"], source_len=len(text))
-        except Exception as exc:  # noqa: BLE001
-            LOGGER.warning("home_city save failed: %s", type(exc).__name__)
+        _save_city_from_turn(store, uid, result, text)
 
+    # The extractor must only ever see the user's own words: platform metadata
+    # (e.g. "User location: Los Angeles") would otherwise be saved as a fact.
     if background is not None and store:
         background.append((store, uid, text, reply))
 
@@ -937,6 +1065,27 @@ async def run_pipeline(
     result["memory_lines"] = memory_lines
     result["elapsed_ms"] = int((time.perf_counter() - started) * 1000)
     return result
+
+
+def _save_city_from_turn(store: Any, uid: str, result: dict[str, Any], text: str) -> None:
+    """
+    Only the user's own words save a city (TASK fix #4):
+
+    - "I live in X" / "I'm based in X"  -> home_city (durable)
+    - "I'm in X"                        -> current_city (for this brief and the
+                                           next one, not presented as home)
+    - platform-supplied location        -> nothing at all, ever
+    - remembered city                   -> already stored, nothing to do
+    """
+    source = result.get("city_source") or ""
+    city = result.get("city") or ""
+    if not city or source == CITY_FROM_PLATFORM or source == CITY_FROM_MEMORY:
+        return
+    kind = "home_city" if source == CITY_FROM_MESSAGE_HOME else "current_city"
+    try:
+        store.upsert_fact(uid, kind=kind, subject=kind, value=city, source_len=len(text))
+    except Exception as exc:  # noqa: BLE001
+        LOGGER.warning("city save failed: %s", type(exc).__name__)
 
 
 _FORGET_PREFIX = re.compile(

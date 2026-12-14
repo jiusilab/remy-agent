@@ -17,6 +17,42 @@ from memory import KINDS, apply_extraction, parse_extraction
 
 LOGGER = logging.getLogger("remy.extract")
 
+# Safety net on top of the prompt (live bug 2026-12-14): ASI:One metadata such as
+# "User location: Los Angeles, California" must never become a saved city. The
+# user's own words are passed in already stripped, but a model can still copy the
+# platform town from the reply (the brief header names it). A city value that
+# appears nowhere in the user's message is therefore not the user's statement.
+_CITY_KINDS = ("home_city", "current_city")
+_CITY_JUNK = {"", "unknown", "none", "n/a", "not provided", "asia", "europe", "usa"}
+
+
+def _user_stated(user_text: str, value: str) -> bool:
+    """True when `value` (or its first word-group) appears in the user's words."""
+    haystack = (user_text or "").lower()
+    needle = " ".join((value or "").split()).strip(" .,;:").lower()
+    if not needle:
+        return False
+    if needle in haystack:
+        return True
+    head = needle.split(",")[0].strip()
+    return len(head) >= 3 and head in haystack
+
+
+def drop_unstated_cities(parsed: dict[str, list[dict[str, Any]]], user_text: str
+                         ) -> dict[str, list[dict[str, Any]]]:
+    """Remove home_city / current_city upserts the user never actually stated."""
+    kept = []
+    for item in parsed.get("upsert", []):
+        if item.get("kind") in _CITY_KINDS:
+            value = str(item.get("value") or "").strip()
+            if value.lower() in _CITY_JUNK or not _user_stated(user_text, value):
+                LOGGER.info("dropped unstated city fact (kind=%s, %d chars)",
+                            item.get("kind"), len(value))
+                continue
+        kept.append(item)
+    return {"upsert": kept, "delete": parsed.get("delete", [])}
+
+
 EXTRACT_SYSTEM_PROMPT = (
     "You extract durable, user-stated facts from ONE chat turn. "
     'Reply with STRICT JSON only, no prose, no code fences: '
@@ -26,6 +62,9 @@ EXTRACT_SYSTEM_PROMPT = (
     '"subject" is a short lower-case key (e.g. "home_city", "peanut", "amy"). '
     '"value" is a short human-readable value (e.g. "Singapore", "allergic to peanuts", '
     '"birthday"). '
+    '"home_city" ONLY if the user says it is home ("I live in X"); "current_city" if '
+    "they only say where they are now. A city the assistant merely mentioned (in its "
+    "reply or in a location line) is NEVER a user fact. "
     "Rules: only facts the user stated about themselves or their pets; never guess; "
     "never record health conditions the user did not state; never record mood or "
     "mental state; no addresses, phone numbers, emails or account numbers. "
@@ -48,7 +87,8 @@ async def extract_and_store(store: Any, uid: str, user_text: str, reply_text: st
         prompt = (
             "USER MESSAGE:\n"
             f"{user_text[:1200]}\n\n"
-            "ASSISTANT REPLY (context only, never a source of facts):\n"
+            "ASSISTANT REPLY (context only, never a source of facts; any city named "
+            "here is NOT the user's statement):\n"
             f"{reply_text[:800]}\n\n"
             "Return the JSON now."
         )
@@ -62,7 +102,9 @@ async def extract_and_store(store: Any, uid: str, user_text: str, reply_text: st
         if not result.get("ok"):
             LOGGER.info("extraction skipped (%s)", result.get("error") or "llm_failure")
             return {"written": 0, "deleted": 0}
-        parsed = parse_extraction(result.get("text", ""))
+        # Only the user's own words are a source (never the reply, never platform
+        # metadata): the prompt keeps the reply as context, the guard enforces it.
+        parsed = drop_unstated_cities(parse_extraction(result.get("text", "")), user_text)
         counts = apply_extraction(store, uid, parsed, source_len=len(user_text))
         LOGGER.info(
             "extraction ok: %d upsert / %d delete requested, %d written / %d deleted, %d ms",
