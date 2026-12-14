@@ -1,6 +1,128 @@
 # STATUS
 
-**Last updated:** 2026-12-13 · pi (auto-coder) — Hark's v1 review feedback addressed (#1 stale results, #2 topics label)
+**Last updated:** 2026-12-14 · pi (auto-coder) — live ASI:One inbound bug fixed
+(platform location mistaken for the user's words; wrong city, bad memory, stiff reply)
+
+## v3 · Live ASI:One bug (first real chat, 2026-12-14 13:34–13:36 CST) — DONE (local commit `fix(inbound)`, not pushed)
+
+**Symptom.** Inbound text was 68/76/83 chars for prompts the user typed in ~25–40
+(`@remy-brief I'm in Singapore`). The user said Singapore, got a **Los Angeles** brief, and
+memory saved **"home city: Los Angeles, California"**. Turn 1 also replied
+"I need a city first".
+
+**Diagnosis.** ASI:One does not deliver the bare typed text: it prefixes the agent
+mention and appends context it derives about the user — on that box a coarse location
+from IP (Los Angeles). The old pipeline treated the whole blob as the user's words, so
+(a) `extract_city` had no `I'm in X` sentence left to match, and (b) the remembered city
+(and later the extractor) picked up "Los Angeles, California".
+
+| # | fix | where |
+|---|---|---|
+| 1 | Splitter for the inbound turn: user words vs. platform context + `REMY_DEBUG_INBOUND` log | **new** `agent/inbound.py`, wired in `pipeline.run_pipeline` |
+| 2 | City priority: current message > user's remembered city > platform location > ask | `pipeline.resolve_city` |
+| 3 | Platform location: used for the brief, **never saved**, one soft closing line | `pipeline.platform_notice` / `_append_platform_notice` |
+| 4 | Memory: only the user's own words; `I'm in X` → `current_city`, `I live in X` → `home_city` | `pipeline._save_city_from_turn`, `extract.drop_unstated_cities`, `memory.KINDS` |
+| 5 | Warmer, one-line city ask (only when no source has a city) | `pipeline._city_prompt` |
+| 6 | Badge is one small footer line; `🧠 Used from memory` is one compact line above it | `llm_client.format_badge`, `pipeline._append_memory_line` |
+| 7 | 18 new offline tests (59 total) | `agent/test_smoke.py` |
+
+### New badge / footer shape
+
+```
+… brief body …
+🧠 Used from memory: 1) home city: Singapore · 2) health: allergic to pollen
+
+`⚡ Nebius · deepseek-ai/DeepSeek-V4.1-Flash-1017-fast · 1702 ms · 186.8 tok/s · 2614 tokens`
+```
+
+Both numbers still come from the real Nebius response for that reply (`fallback` when the
+model did not answer). The pet opt-in question, when present, is appended after the footer
+(it is a conversation turn, not part of the brief).
+
+### Inbound parsing: how it works
+
+`agent/inbound.py` returns `user_text`, `platform_city`, `platform_lines` and the
+`segments` that matched. Rules, in order:
+
+1. leading agent mention (`@remy-brief`, `@Remy`, `@remy_brief`) → stripped;
+2. fenced blocks that parse as JSON or yaml-ish `key: value` with location/context keys;
+3. whole lines starting with a platform label (`User location:`, `Location:`,
+   `[context]`, `City:`, `Timezone:`, `Coordinates:`, `metadata:` …) or a quoted footer
+   (`> Your location: …`, `> You are in …` — only without a `?`, so "You are in
+   Singapore, right?" stays the user's);
+4. inline `Label: value` fragments, including bracketed lists
+   (`[Context: User location: Los Angeles | Timezone: America/Los_Angeles]`);
+5. a sentence wrapper (`The following user context is provided for you: …`);
+6. **last-resort guess**: a bare `{"location": …}` blob inside prose.
+
+The city is taken from `location`/`city`/`place`/`region`/`address` (JSON, nested JSON, or
+`Label: value`), trimmed at the first comma (`Los Angeles, California, United States` →
+`Los Angeles`). `unknown`, `n/a`, placeholders and coordinates-only are **not** a city.
+
+**Nothing is ever invented:** if no rule matches, `user_text` is the input unchanged.
+
+### Assumptions — please verify with one real sample (Hark)
+
+No real ASI:One payload was available on this box, so the patterns above are designed from
+the character counts and the observed Los Angeles leak, not from a captured sample.
+
+To check how a real turn is being split:
+
+```bash
+REMY_DEBUG_INBOUND=1 … python agent.py      # DEBUG log line per turn:
+# inbound raw=83 chars user=16 chars stripped=67 segments=mention,line platform_city='Los'(11)
+```
+
+The log carries **lengths, matched labels and the first 3 characters of the platform
+city only** — never message text (hard rule #8). For a one-off raw capture add
+`REMY_DEBUG_INBOUND_TEXT=1`: the raw turn is appended to `data/inbound-debug.log`
+(mode 600, `data/` is gitignored, nothing goes to the agent log). Please delete that file
+afterwards.
+
+If the real sample does not match, the fix is a single regex/rule in `inbound.py` — the
+rest of the pipeline already consumes "user words" and "platform city" separately.
+
+### City priority, verified live
+
+| turn | city used | saved |
+|---|---|---|
+| `@remy-brief I'm in Singapore` + `User location: Los Angeles, California` | **Singapore** (message) | `current_city: Singapore` |
+| later turn `what's today like?` + `User location: Los Angeles, California` | **Singapore** (memory) | unchanged |
+| `@remy-brief what's today like?` + `User location: Los Angeles, California` (fresh user) | **Los Angeles** (platform) + soft line | **nothing** |
+| `remember that I live in Singapore` | — | `home_city: Singapore` |
+| `@remy-brief what should I watch out for today?` (no city anywhere) | none → one-line ask | nothing |
+
+### Bug found while verifying (fixed in the same commit)
+
+The first live loop still stored `current_city: Los Angeles, California`: the background
+extractor sees the assistant reply as context, the reply header contains the platform
+city, and the model copied it. Two guards now: the extractor only receives the
+**user's own words**, and `extract.drop_unstated_cities` drops any `home_city` /
+`current_city` whose value does not appear in the user's message (the prompt also states
+"a city named in the reply or in a location line is never a user fact"). Re-ran the same
+loop: DB holds only `current_city: Singapore`.
+
+### Tests & live runs this session
+
+| check | result |
+|---|---|
+| `agent/test_smoke.py` | **59/59 pass**, fully offline, **~5 s** (18 new) |
+| New tests | platform location used + soft line + **not saved**; user-stated city overrides memory **and** platform; `I live in X` sets home city; `@mention` stripped; no city anywhere → short warm ask; checker of 10 parser shapes; extractor never sees platform text; unstated-city guard; compact memory line + footer badge; platform-only turn saves nothing |
+| `scripts/try_local.py` Singapore example | **5.5 s** end to end (ceiling 20 s) |
+| `--loop` v1 repro (Singapore + LA metadata, 4 turns) | 5.1 / 4.8 / 4.9 / 5.1 s, every brief **Singapore**, DB = `current_city: Singapore` |
+| `--loop` home + platform | `remember that I live in Singapore` → 1.5 s, later briefs Singapore, DB = `home_city: Singapore` |
+| `--loop` pure platform (LA only) | 5.3 s, `Using Los Angeles from your ASI:One location — tell me if you're somewhere else.`, DB empty |
+| No city anywhere | 1.5 s, `Remy · happy to help — which city are you in? …` |
+| Recall/forget/help | 2 ms / 2 ms / 0 ms |
+| Hard rules 1–9 | ack-first, 15 s guard + template fallback, `Remy` header, real weather+search+LLM, telemetry, real badge, proxy only for Nebius, no secrets or message text in logs |
+
+Files touched: `agent/inbound.py` (new), `agent/pipeline.py`, `agent/intent.py`,
+`agent/memory.py`, `agent/extract.py`, `agent/llm_client.py`, `agent/test_smoke.py`,
+`agent/.env.example`, `README.md`, `docs/STATUS.md`. `remy.service`,
+`/opt/remy/shipmas-starter` and `agent/.env` untouched.
+
+---
+
 
 ## v2 · Hark's v1 review — DONE (local commits only, not pushed)
 
