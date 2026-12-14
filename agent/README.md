@@ -5,6 +5,30 @@ Minimal Python uAgents / Agentverse starter for the **Get your agent hired** cha
 The starter acknowledges Chat Protocol messages immediately, enforces a 15-second reply deadline with a clean fallback, keeps bounded per-sender multi-turn memory for ASI:One follow-ups, and supports **Nebius Token Factory** (primary) or **OpenAI** (`OPENAI_API_KEY`) out of the box.
 The Chat Protocol handler sends a non-blocking server-side telemetry ping with a project-keyed `hashed_person_id` only on real user text turns (never on empty session control frames and never sending raw agent addresses).
 
+## Key features
+
+- **Free daily brief** (default path): live weather, nearby events and topic news, written by Nebius/OpenAI in under 20 s. It never asks for payment and sends no add-on prompt.
+- **Multi-turn memory**: cities, interests, people and dates, plus a one-time pet opt-in for vaccine/deworming dates. Raw agent addresses are never stored (HMAC `uid` only).
+- **Optional Remy Plus · week-ahead plan**: a 7-day outlook for the user's city with the best 2-hour outdoor window each day, weekend events, and pet notes. This uses the official Fetch.ai **Agent Payment Protocol** (`fet_direct`) on the **stable testnet / Dorado only** for a fixed testnet FET price (default `0.1`).
+- **Payment safety**: on-chain verification via `cosmpy` checks recipient, sender and atestfet amount; used transaction hashes are stored so one payment unlocks one plan. Mainnet is never used, and no new private keys are created. The sender is the existing agent wallet derived from `AGENT_SEED`.
+
+## Usage
+
+```bash
+# Free daily brief — unchanged, no payment prompt
+python3 agent.py --local-test "I'm in Singapore — what should I watch out for today?"
+
+# Optional paid add-on trigger (live chat or local): explicit ask only
+#   "plan my week" / "week plan" / "Remy Plus" / "upgrade"
+# The agent replies with a short explanation, then a RequestPayment for 0.1 testnet FET.
+# After a verified CommitPayment it sends CompletePayment and the week plan.
+
+# Exercise the week-plan generator directly, with no payment or chain calls
+python3 ../scripts/try_week_plan.py "plan my week in Singapore"
+```
+
+The paid add-on is **disabled unless** `FET_USE_TESTNET` is exactly `true` (the default). Set it to any other value to start the agent with payments refused. `FIXED_FET_AMOUNT` overrides the default price; `WEEK_PLAN_TIMEOUT_SECONDS` caps plan generation. The free brief, `remy.service` and the existing wallet seed are untouched.
+
 ## Registration checklist
 
 - [ ] Copy `.env.example` to `.env`, generate a unique `AGENT_SEED` (`python3 -c "import secrets; print(secrets.token_hex(24))"`), and set either `NEBIUS_API_KEY` + `NEBIUS_MODEL_ID` or `OPENAI_API_KEY`.
@@ -21,7 +45,7 @@ The Chat Protocol handler sends a non-blocking server-side telemetry ping with a
 ```bash
 cp .env.example .env
 python3 -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
+pip install -r requirements.txt   # includes cosmpy for optional testnet verification
 
 # 1. Generate a unique AGENT_SEED and add it to .env
 python3 -c "import secrets; print(secrets.token_hex(24))"

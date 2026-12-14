@@ -1,7 +1,78 @@
 # STATUS
 
-**Last updated:** 2026-12-14 · pi (auto-coder) — live ASI:One inbound bug fixed
-(platform location mistaken for the user's words; wrong city, bad memory, stiff reply)
+**Last updated:** 2026-12-14 · pi (auto-coder) — optional Remy Plus paid add-on
+(official Fetch.ai Agent Payment Protocol, testnet only; free brief unchanged)
+
+## v4 · Optional paid add-on: Remy Plus · week-ahead plan — DONE (local commits only, not pushed)
+
+**Scope.** A strictly optional seller-side add-on using the official Fetch.ai Agent
+Payment Protocol with direct testnet FET (`fet_direct`). The free daily brief keeps the
+same code path, the same <20 s target and **no payment prompt**. No new keys, no faucet
+call, no transaction broadcast, no mainnet, and `remy.service` / `agent/.env` untouched.
+
+### Flow
+
+1. Trigger only on an explicit ask: `plan my week`, `week plan`, `week-ahead plan`,
+   `weekly outlook`, `Remy Plus`, `upgrade` (plus Chinese equivalents). Ambiguous text
+   such as "what does my week look like?" stays a free brief.
+2. Before charging, resolve the city (message > remembered city > ASI:One platform city).
+   If none, reply with a short city question and **do not** send a payment request.
+3. Store the request per `(HMAC uid, session)`, send a short chat explanation, then send
+   `RequestPayment` with `accepted_funds=[Funds(currency="FET", amount="0.1",
+   payment_method="fet_direct")]`, `recipient=agent.wallet.address()`,
+   `deadline_seconds=300`, `reference=session`, and metadata
+   `fet_network="stable-testnet"` / `service="week_plan"`.
+4. On `CommitPayment`: verify in a worker thread via `cosmpy`
+   `LedgerClient(NetworkConfig.fetchai_stable_testnet()).query_tx()` (10 s timeout).
+   A qualifying transfer event must have `recipient == agent wallet`,
+   `sender == metadata["buyer_fet_wallet"]` (or `buyer_fet_address`) and
+   `amount >= expected` in `atestfet`. Missing wallet / wrong amount / failed tx →
+   `CancelPayment` + friendly note; `RejectPayment` → one graceful note, no nagging.
+5. Idempotency: transaction hashes are claimed atomically in SQLite before the plan is
+   built, so one testnet payment unlocks at most one plan. The raw sender address is never
+   stored, only the same HMAC `uid` used by memory.
+6. On success: send `CompletePayment` first, then the 7-day plan. The generator reuses the
+   free brief tools (Open-Meteo daily/hourly, Tavily weekend events, existing memory/pet
+   notes) and has a code-rendered fallback if the LLM is slow. No vet/medical advice.
+7. The payment protocol is included with `publish_manifest=True`, role `seller`.
+   ChatAcknowledgement remains immediate and happens before any of this.
+8. Hard testnet guard: `FET_USE_TESTNET` defaults to `true`; any other value refuses to
+   start the payment protocol (warning logged, add-on disabled). The add-on is mentioned
+   only in `help`/intro, never in the free brief.
+
+### Files
+
+| file | change |
+|---|---|
+| `agent/payments.py` | **new** seller protocol, SQLite request/tx store, amount parsing, cosmpy verification, cancel/reject/completion handlers, testnet guard |
+| `agent/week_plan.py` | **new** 7-day outlook, best 2-hour outdoor window per day, weekend events, pet notes, template fallback |
+| `agent/tools.py` | `fetch_week_weather` (hourly + daily, same never-raise contract) |
+| `agent/intent.py` | `week_plan` intent + tight trigger/city patterns |
+| `agent/pipeline.py` | help line, non-live week-plan branch, free brief untouched |
+| `agent/agent.py` | trigger intercept before pipeline, seller protocol included with manifest |
+| `agent/test_smoke.py` | 79 offline tests (20 new): triggers, free-brief purity, RequestPayment fields, verify success/fail/missing wallet, tx idempotency, mainnet guard, privacy, generator |
+| `agent/requirements.txt` | `cosmpy>=0.12.2` |
+| `agent/.env.example` | `FET_USE_TESTNET`, `FIXED_FET_AMOUNT`, optional `WEEK_PLAN_TIMEOUT_SECONDS` |
+| `scripts/try_week_plan.py` | **new** direct week-plan run (no payment/chain), prints timing |
+| `agent/README.md` | key features + usage for the optional testnet add-on |
+
+### Verification this session
+
+| check | result |
+|---|---|
+| `agent/test_smoke.py` | **79/79 pass**, fully offline, **~5.2 s** |
+| `scripts/try_local.py` Singapore free brief | **9.8 s** end to end (ceiling 20 s), no payment prompt, no Remy Plus mention |
+| `scripts/try_week_plan.py "plan my week in Singapore"` | **4.6 s** end to end, 7 day lines + weekend section + footer badge |
+| Trigger without a city | one short city question, no `RequestPayment`, nothing stored as paid |
+| Mainnet guard | `FET_USE_TESTNET=false` → protocol returns `None`, verification refuses before any chain query |
+| Idempotency | duplicate `CommitPayment` with the same tx → `CancelPayment`, no second plan, no second verification |
+| Privacy | payment DB contains only HMAC uid/session text, never the raw sender |
+| Hard rules | ack-first, free-brief path unchanged, no secrets/message text in logs, no faucet/broadcast, `remy.service` + `/opt/remy/shipmas-starter` untouched |
+
+Free-brief timing varies with model/network; the measured run was 9.8 s, still below the
+20 s ceiling. Earlier sessions measured ~5 s. No new latency was added to the free path.
+
+---
 
 ## v3 · Live ASI:One bug (first real chat, 2026-12-14 13:34–13:36 CST) — DONE (local commit `fix(inbound)`, not pushed)
 

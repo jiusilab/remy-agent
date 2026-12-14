@@ -28,6 +28,10 @@ TAVILY_URL = "https://api.tavily.com/search"
 
 TOOL_TIMEOUT_SECONDS = 5.0
 HOURLY_FIELDS = "temperature_2m,precipitation_probability,uv_index,wind_speed_10m"
+DAILY_FIELDS = (
+    "temperature_2m_max,temperature_2m_min,precipitation_probability_max,"
+    "precipitation_sum,uv_index_max,wind_speed_10m_max,weather_code,sunrise,sunset"
+)
 
 
 def _tool_timeout() -> float:
@@ -143,6 +147,88 @@ def _at(hourly: dict[str, Any], key: str, idx: int) -> float | None:
         return round(float(val), 1)
     except (TypeError, ValueError):
         return None
+
+
+async def fetch_week_weather(place: dict[str, Any], *, days: int = 7) -> dict[str, Any]:
+    """
+    7-day Open-Meteo outlook for Remy Plus (hourly + daily).
+
+    The hourly series is what lets the week plan name a best outdoor window per
+    day; the daily series is the compact min/max/rain/UV summary. Same direct
+    connection as fetch_weather (no proxy), same never-raise contract.
+    """
+    if not place.get("ok"):
+        return {"ok": False, "error": "no_place"}
+    wanted = max(1, min(int(days), 16))
+    started = time.perf_counter()
+    try:
+        async with _client(_tool_timeout()) as client:
+            resp = await client.get(
+                FORECAST_URL,
+                params={
+                    "latitude": place["latitude"],
+                    "longitude": place["longitude"],
+                    "hourly": HOURLY_FIELDS,
+                    "daily": DAILY_FIELDS,
+                    "forecast_days": wanted,
+                    "timezone": "auto",
+                },
+            )
+        data = resp.json() or {}
+        hourly = data.get("hourly") or {}
+        daily = data.get("daily") or {}
+        times = hourly.get("time") or []
+        if not times and not (daily.get("time") or []):
+            return {"ok": False, "error": "empty_forecast"}
+        hours = [
+            {
+                "time": ts,
+                "temp_c": _at(hourly, "temperature_2m", i),
+                "precip_prob": _at(hourly, "precipitation_probability", i),
+                "uv": _at(hourly, "uv_index", i),
+                "wind_kmh": _at(hourly, "wind_speed_10m", i),
+            }
+            for i, ts in enumerate(times)
+        ]
+        daily_rows = []
+        keys = {
+            "temp_max": "temperature_2m_max",
+            "temp_min": "temperature_2m_min",
+            "precip_prob": "precipitation_probability_max",
+            "precip_mm": "precipitation_sum",
+            "uv_max": "uv_index_max",
+            "wind_max": "wind_speed_10m_max",
+            "weather_code": "weather_code",
+            "sunrise": "sunrise",
+            "sunset": "sunset",
+        }
+        for i, day in enumerate(daily.get("time") or []):
+            row: dict[str, Any] = {"date": day}
+            for out_key, api_key in keys.items():
+                if api_key in ("sunrise", "sunset"):
+                    values = daily.get(api_key) or []
+                    row[out_key] = values[i] if i < len(values) else None
+                    continue
+                raw = daily.get(api_key) or []
+                val = raw[i] if i < len(raw) else None
+                if val is None:
+                    row[out_key] = None
+                else:
+                    try:
+                        row[out_key] = round(float(val), 1)
+                    except (TypeError, ValueError):
+                        row[out_key] = None
+            daily_rows.append(row)
+        return {
+            "ok": True,
+            "hours": hours,
+            "days": daily_rows,
+            "timezone": data.get("timezone") or place.get("timezone"),
+            "latency_ms": int((time.perf_counter() - started) * 1000),
+        }
+    except Exception as exc:  # noqa: BLE001
+        LOGGER.warning("week weather failed: %s", type(exc).__name__)
+        return {"ok": False, "error": type(exc).__name__}
 
 
 async def tavily_search(

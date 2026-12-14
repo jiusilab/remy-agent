@@ -2,3 +2,5 @@ uagents>=0.26.1
 uagents-core>=0.4.12
 httpx>=0.28.1
 python-dotenv>=1.2.4
+# On-chain verification for the optional Remy Plus testnet add-on (fet_direct).
+cosmpy>=0.12.2

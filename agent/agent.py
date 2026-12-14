@@ -29,6 +29,8 @@ except ImportError:
 
 import pipeline
 from fetch_users_ping import track_shipmas_user
+from inbound import parse_inbound
+from intent import INTENT_WEEK_PLAN, classify_intent
 from llm_client import format_badge, resolve_llm_config
 
 _MEMORY = None
@@ -228,6 +230,61 @@ async def handle_user_query(
     return reply
 
 
+async def handle_week_plan_request(
+    ctx: object,
+    sender: str,
+    raw_text: str,
+    buyer_text: str,
+    *,
+    wallet_address: str,
+) -> None:
+    """
+    Optional paid add-on trigger (explicit ask only).
+
+    Stores the request for (uid, session), sends a short explanation, then the
+    official RequestPayment. Never called for a normal brief.
+    """
+    import payments
+    import week_plan
+
+    if not payments.payment_enabled():
+        await ctx.send(sender, payments.create_text_chat(payments.disabled_text()))
+        return
+    if not wallet_address:
+        LOGGER.warning("week-plan request refused: no agent wallet address")
+        await ctx.send(sender, payments.create_text_chat(payments.disabled_text()))
+        return
+
+    inbound = parse_inbound(raw_text)
+    memory = get_memory()
+    uid = payments.uid_for_sender(sender, memory)
+    city, _source = week_plan.request_city(
+        memory, uid, buyer_text, platform_city=inbound.platform_city
+    )
+    if not city:
+        # Do not ask for money before we know where the user is.
+        await ctx.send(sender, payments.create_text_chat(payments.city_needed_text()))
+        return
+
+    session = str(getattr(ctx, "session", "") or uuid4())
+    store = payments.get_payment_store()
+    store.save_request(
+        uid,
+        session,
+        buyer_text,
+        payments.fixed_amount(),
+        platform_city=inbound.platform_city,
+    )
+    LOGGER.info(
+        "week-plan offer session=%s city_src=%s chars=%d",
+        session[:12],
+        _source or "-",
+        len(buyer_text),
+    )
+    await ctx.send(sender, payments.create_text_chat(payments.offer_text()))
+    await ctx.send(sender, payments.build_request_payment(wallet_address, session))
+
+
 def create_uagent():
     """Construct the uAgents Agent + Chat Protocol instance."""
     from uagents import Agent, Context, Protocol
@@ -253,6 +310,13 @@ def create_uagent():
         port=_int_env("AGENT_PORT", 8001),
         mailbox=os.getenv("AGENT_MAILBOX", "true").lower() == "true",
     )
+
+    wallet_address = ""
+    try:
+        wallet_address = str(agent.wallet.address())
+    except Exception as exc:  # noqa: BLE001 - chat must still work
+        LOGGER.warning("agent wallet unavailable (%s); paid add-on disabled",
+                       type(exc).__name__)
 
     chat_proto = Protocol(spec=chat_protocol_spec)
 
@@ -282,6 +346,19 @@ def create_uagent():
         track_shipmas_user(sender)
         ctx.logger.info("Handling inbound text (%d chars)", len(user_text))
 
+        # 3b. Optional paid add-on, only on an explicit ask. The free brief path
+        #     below is untouched and never sends a payment prompt.
+        buyer_text = parse_inbound(user_text).user_text or user_text
+        if classify_intent(buyer_text) == INTENT_WEEK_PLAN:
+            await handle_week_plan_request(
+                ctx,
+                sender,
+                user_text,
+                buyer_text,
+                wallet_address=wallet_address,
+            )
+            return
+
         # 4. Pipeline under the hard <15s SLA guard. Any memory extraction this
         #    turn triggers is launched after the reply is sent, not before.
         memory = get_memory()
@@ -307,6 +384,22 @@ def create_uagent():
         ctx.logger.debug("Ack for %s", msg.acknowledged_msg_id)
 
     agent.include(chat_proto, publish_manifest=True)
+
+    # Optional seller-side Agent Payment Protocol. Testnet only; disabled unless
+    # FET_USE_TESTNET is exactly 'true' and the agent wallet is available.
+    try:
+        import payments
+
+        payment_proto = payments.create_payment_protocol(
+            wallet_address=wallet_address, memory_getter=get_memory
+        )
+        if payment_proto is not None:
+            agent.include(payment_proto, publish_manifest=True)
+            LOGGER.info("paid add-on enabled: Remy Plus, testnet only")
+        else:
+            LOGGER.warning("paid add-on disabled (testnet guard or missing wallet)")
+    except Exception as exc:  # noqa: BLE001 - free brief must still start
+        LOGGER.error("payment protocol unavailable: %s", type(exc).__name__)
     return agent
 
 

@@ -15,6 +15,9 @@ INTENT_RECALL = "recall"
 INTENT_FORGET = "forget"
 INTENT_HELP = "help"
 INTENT_PET = "pet"
+# Optional paid add-on (Remy Plus · week-ahead plan). Only an explicit ask
+# triggers it; a normal brief never mentions or sends a payment request.
+INTENT_WEEK_PLAN = "week_plan"
 
 # --- intent patterns -------------------------------------------------------
 _RECALL_PATTERNS = (
@@ -64,12 +67,29 @@ _HELP_PATTERNS = (
     r"^\s*(hi|hello|hey|yo)\s*[!.?]*\s*$",
 )
 
+# Explicit paid-add-on asks only. Keep this tight: "what's my week like" is a
+# free brief, not a purchase.
+_WEEK_PLAN_PATTERNS = (
+    r"\bplan (?:my|the|our) week\b",
+    r"\bplan (?:my|the|our) week ahead\b",
+    r"\bweek[- ]ahead plan\b",
+    r"\bweek (?:plan|planner)\b",
+    r"\bweekly (?:plan|planner|outlook)\b",
+    r"\bremy plus\b",
+    r"^\s*upgrade(?:\s+(?:me|to remy plus|my plan))?\s*[.!?]*\s*$",
+    r"一周计划",
+    r"计划(?:一下)?我的一周",
+)
+
 _PET_WORDS = (
     "corgi", "dog", "puppy", "cat", "kitten", "rabbit", "bunny", "hamster",
     "parrot", "bird", "fish", "turtle", "guinea pig", "ferret", "pet",
 )
 
 _CITY_PATTERNS = (
+    # Remy Plus asks name the city after the trigger ("plan my week in Singapore").
+    r"\b(?:plan (?:my|the|our) week(?: ahead)?|week[- ]ahead plan|week (?:plan|planner)|weekly (?:plan|outlook)) (?:in|for) ([A-Z][A-Za-z\u00C0-\u024F.'\- ]{1,40})",
+    r"\bremy plus (?:in|for) ([A-Z][A-Za-z\u00C0-\u024F.'\- ]{1,40})",
     r"\bi(?:'m| am) in ([A-Z][A-Za-z\u00C0-\u024F.'\- ]{1,40})",
     r"\bi live in ([A-Z][A-Za-z\u00C0-\u024F.'\- ]{1,40})",
     r"\bi(?:'m| am) (?:based|staying|visiting|moving) in ([A-Z][A-Za-z\u00C0-\u024F.'\- ]{1,40})",
@@ -127,6 +147,9 @@ def classify_intent(text: str) -> str:
     for pat in _REMEMBER_PATTERNS:
         if re.search(pat, low):
             return INTENT_REMEMBER
+    for pat in _WEEK_PLAN_PATTERNS:
+        if re.search(pat, low):
+            return INTENT_WEEK_PLAN
     return INTENT_BRIEF
 
 

@@ -31,7 +31,7 @@ from datetime import date
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import freshness
 import agent
@@ -41,7 +41,9 @@ import fetch_users_ping
 import intent
 import llm_client
 import memory
+import payments
 import pipeline
+import week_plan
 
 SENDER = "agent1qsmoketestuser0001"
 
@@ -195,6 +197,9 @@ class RemyTestBase(unittest.TestCase):
         os.environ["NEBIUS_MODEL_ID"] = "test-model"
         os.environ["NEBIUS_API_KEY"] = "test-nebius-key"
         os.environ["LLM_TIMEOUT_SECONDS"] = "8"
+        os.environ["FET_USE_TESTNET"] = "true"
+        os.environ.pop("FIXED_FET_AMOUNT", None)
+        payments.reset_payment_store()
         agent.reset_memory()
         self.store = memory.MemoryStore(self.dir / "memory.db", key=b"unit-test-memory-key")
         os.environ["MS_USERS_ENDPOINT"] = f"{self.telemetry.base_url}/api/v1/public/users"
@@ -935,6 +940,395 @@ class CityPriorityTests(RemyTestBase):
 async def _run(queue, spy):
     for store, uid, user_text, reply in queue:
         await spy(store, uid, user_text, reply)
+
+
+class WeekPlanTriggerTests(RemyTestBase):
+    def test_explicit_asks_trigger_the_paid_add_on(self) -> None:
+        for text in (
+            "plan my week",
+            "week plan",
+            "week ahead plan",
+            "Remy Plus",
+            "upgrade",
+            "plan my week in Singapore",
+            "weekly outlook",
+        ):
+            self.assertEqual(intent.classify_intent(text), intent.INTENT_WEEK_PLAN, text)
+
+    def test_normal_and_ambiguous_messages_stay_free_brief(self) -> None:
+        for text in (
+            "I'm in Singapore, what's up today?",
+            "what does my week look like?",
+            "upgrade my phone plan",
+            "help",
+            "remember that I live in Singapore",
+        ):
+            self.assertNotEqual(
+                intent.classify_intent(text), intent.INTENT_WEEK_PLAN, text
+            )
+
+    def test_free_brief_has_no_payment_prompt(self) -> None:
+        reply = asyncio.run(self._ask("I'm in Singapore, what's up today?"))
+        self.assertTrue(reply.startswith("Remy"))
+        self.assertIn("🌤 Weather:", reply)
+        self.assertNotIn("Remy Plus", reply)
+        self.assertNotIn("testnet FET", reply)
+        self.assertNotIn("RequestPayment", reply)
+
+    def test_help_may_mention_remy_plus_but_brief_does_not(self) -> None:
+        reply = asyncio.run(self._ask("help"))
+        self.assertIn("plan my week", reply)
+        self.assertIn("Remy Plus", reply)
+
+    def test_request_payment_fields(self) -> None:
+        req = payments.build_request_payment("fetch1agentwallet", "sess-42")
+        self.assertIsInstance(req, payments.RequestPayment)
+        self.assertEqual(len(req.accepted_funds), 1)
+        funds = req.accepted_funds[0]
+        self.assertEqual(funds.currency, "FET")
+        self.assertEqual(funds.amount, "0.1")
+        self.assertEqual(funds.payment_method, "fet_direct")
+        self.assertEqual(req.recipient, "fetch1agentwallet")
+        self.assertEqual(req.deadline_seconds, 300)
+        self.assertEqual(req.reference, "sess-42")
+        self.assertEqual(req.metadata["fet_network"], "stable-testnet")
+        self.assertEqual(req.metadata["service"], "week_plan")
+
+    def test_fixed_amount_env_override(self) -> None:
+        with patch.dict(os.environ, {"FIXED_FET_AMOUNT": "0.25"}):
+            self.assertEqual(payments.fixed_amount(), "0.25")
+            req = payments.build_request_payment("fetch1agentwallet", "s")
+            self.assertEqual(req.accepted_funds[0].amount, "0.25")
+
+    def test_live_trigger_stores_session_and_sends_request_payment(self) -> None:
+        ctx = FakePaymentCtx(session="sess-live-1")
+        asyncio.run(
+            agent.handle_week_plan_request(
+                ctx,
+                SENDER,
+                "plan my week in Singapore",
+                "plan my week in Singapore",
+                wallet_address="fetch1agentwallet",
+            )
+        )
+        types = ctx.types()
+        self.assertEqual(types, ["ChatMessage", "RequestPayment"])
+        request = ctx.sent[1][1]
+        self.assertEqual(request.reference, "sess-live-1")
+        self.assertEqual(request.recipient, "fetch1agentwallet")
+        stored = payments.get_payment_store().get_request(
+            self.store.uid_for(SENDER), "sess-live-1"
+        )
+        self.assertIsNotNone(stored)
+        self.assertIn("Singapore", stored["user_text"])
+
+    def test_trigger_without_city_never_asks_for_payment(self) -> None:
+        ctx = FakePaymentCtx()
+        asyncio.run(
+            agent.handle_week_plan_request(
+                ctx,
+                SENDER,
+                "plan my week",
+                "plan my week",
+                wallet_address="fetch1agentwallet",
+            )
+        )
+        self.assertEqual(ctx.types(), ["ChatMessage"])
+        self.assertIn("which city", ctx.sent[0][1].content[0].text.lower())
+        self.assertIsNone(
+            payments.get_payment_store().get_request(
+                self.store.uid_for(SENDER), "sess-1"
+            )
+        )
+
+    def test_trigger_disabled_on_mainnet_guard(self) -> None:
+        ctx = FakePaymentCtx()
+        with patch.dict(os.environ, {"FET_USE_TESTNET": "false"}):
+            asyncio.run(
+                agent.handle_week_plan_request(
+                    ctx,
+                    SENDER,
+                    "plan my week in Singapore",
+                    "plan my week in Singapore",
+                    wallet_address="fetch1agentwallet",
+                )
+            )
+        self.assertEqual(ctx.types(), ["ChatMessage"])
+        self.assertIn("turned off", ctx.sent[0][1].content[0].text)
+
+
+class PaymentVerificationTests(unittest.TestCase):
+    RECIPIENT = "fetch1recipientagentwallet"
+    BUYER = "fetch1buyerwallet"
+
+    def _tx(self, *, recipient: str | None = None, sender: str | None = None,
+            amount: str = "100000000000000000atestfet", ok: bool = True) -> object:
+        return SimpleNamespace(
+            is_successful=lambda: ok,
+            code=0 if ok else 5,
+            events={
+                "transfer": {
+                    "recipient": recipient if recipient is not None else self.RECIPIENT,
+                    "sender": sender if sender is not None else self.BUYER,
+                    "amount": amount,
+                }
+            },
+        )
+
+    def test_verification_success(self) -> None:
+        with patch.object(payments, "_query_tx", return_value=self._tx()):
+            self.assertTrue(
+                payments._verify_fet_payment_blocking(
+                    "ABC123", "0.1", self.BUYER, self.RECIPIENT
+                )
+            )
+
+    def test_verification_fails_wrong_recipient_sender_amount_or_status(self) -> None:
+        cases = [
+            self._tx(recipient="fetch1someoneelse"),
+            self._tx(sender="fetch1someoneelse"),
+            self._tx(amount="1atestfet"),
+            self._tx(ok=False),
+        ]
+        for tx in cases:
+            with patch.object(payments, "_query_tx", return_value=tx):
+                self.assertFalse(
+                    payments._verify_fet_payment_blocking(
+                        "ABC123", "0.1", self.BUYER, self.RECIPIENT
+                    )
+                )
+
+    def test_mainnet_guard_never_queries_chain(self) -> None:
+        with patch.dict(os.environ, {"FET_USE_TESTNET": "false"}), \
+             patch.object(payments, "_query_tx", side_effect=AssertionError("queried")):
+            self.assertFalse(payments.payment_enabled())
+            self.assertFalse(
+                payments._verify_fet_payment_blocking(
+                    "ABC123", "0.1", self.BUYER, self.RECIPIENT
+                )
+            )
+            self.assertIsNone(
+                payments.create_payment_protocol(wallet_address=self.RECIPIENT)
+            )
+
+
+class FakePaymentCtx:
+    def __init__(self, session: str = "sess-1") -> None:
+        self.session = session
+        self.sent: list[tuple[str, object]] = []
+        self.logger = SimpleNamespace(
+            info=lambda *a, **k: None,
+            debug=lambda *a, **k: None,
+            warning=lambda *a, **k: None,
+            error=lambda *a, **k: None,
+        )
+
+    async def send(self, to: str, msg: object) -> None:
+        self.sent.append((to, msg))
+
+    def types(self) -> list[str]:
+        return [type(msg).__name__ for _, msg in self.sent]
+
+
+class PaymentHandlerTests(RemyTestBase):
+    def _commit(self, *, tx: str = "TX-1", metadata: dict | None = None) -> object:
+        return payments.CommitPayment(
+            funds=payments.Funds(
+                currency="FET", amount="0.1", payment_method="fet_direct"
+            ),
+            recipient="fetch1agentwallet",
+            transaction_id=tx,
+            reference="sess-1",
+            metadata=metadata if metadata is not None else {
+                "buyer_fet_wallet": "fetch1buyerwallet"
+            },
+        )
+
+    def _store_with_request(self) -> tuple[payments.PaymentStore, str]:
+        store = payments.PaymentStore(self.dir / "payments.db")
+        uid = self.store.uid_for(SENDER)
+        store.save_request(uid, "sess-1", "plan my week in Singapore", "0.1")
+        return store, uid
+
+    def test_payment_db_never_stores_the_raw_sender(self) -> None:
+        store, _uid = self._store_with_request()
+        raw = (self.dir / "payments.db").read_bytes()
+        self.assertNotIn(SENDER.encode(), raw)
+        self.assertIn(self.store.uid_for(SENDER).encode(), raw)
+
+    def test_missing_buyer_wallet_cancels_without_verifying(self) -> None:
+        store, _uid = self._store_with_request()
+        ctx = FakePaymentCtx()
+        verify = AsyncMock(return_value=True)
+        with patch.object(payments, "verify_payment", verify):
+            asyncio.run(
+                payments.handle_commit_payment(
+                    ctx,
+                    SENDER,
+                    self._commit(metadata={}),
+                    memory=self.store,
+                    payment_store=store,
+                    agent_wallet_address="fetch1agentwallet",
+                )
+            )
+        verify.assert_not_called()
+        self.assertIn("CancelPayment", ctx.types())
+        self.assertNotIn("CompletePayment", ctx.types())
+
+    def test_verified_payment_completes_then_sends_week_plan(self) -> None:
+        store, _uid = self._store_with_request()
+        ctx = FakePaymentCtx()
+        plans: list[dict] = []
+
+        async def fake_plan(request, **_kwargs):
+            plans.append(request)
+            return "Remy Plus · test week plan"
+
+        with patch.object(payments, "verify_payment", AsyncMock(return_value=True)):
+            asyncio.run(
+                payments.handle_commit_payment(
+                    ctx,
+                    SENDER,
+                    self._commit(),
+                    memory=self.store,
+                    payment_store=store,
+                    agent_wallet_address="fetch1agentwallet",
+                    plan_builder=fake_plan,
+                )
+            )
+        types = ctx.types()
+        self.assertIn("CompletePayment", types)
+        complete_at = types.index("CompletePayment")
+        self.assertIn("ChatMessage", types[complete_at + 1:])
+        self.assertEqual(len(plans), 1)
+        self.assertIn("Singapore", plans[0]["user_text"])
+        self.assertTrue(store.transaction_used("TX-1"))
+
+    def test_failed_verification_cancels(self) -> None:
+        store, _uid = self._store_with_request()
+        ctx = FakePaymentCtx()
+        with patch.object(payments, "verify_payment", AsyncMock(return_value=False)):
+            asyncio.run(
+                payments.handle_commit_payment(
+                    ctx,
+                    SENDER,
+                    self._commit(),
+                    memory=self.store,
+                    payment_store=store,
+                    agent_wallet_address="fetch1agentwallet",
+                )
+            )
+        self.assertIn("CancelPayment", ctx.types())
+        self.assertNotIn("CompletePayment", ctx.types())
+
+    def test_one_transaction_unlocks_only_one_plan(self) -> None:
+        store, _uid = self._store_with_request()
+        plans: list[str] = []
+
+        async def fake_plan(_request, **_kwargs):
+            plans.append("sent")
+            return "Remy Plus · test week plan"
+
+        verify = AsyncMock(return_value=True)
+        with patch.object(payments, "verify_payment", verify):
+            for attempt in range(2):
+                ctx = FakePaymentCtx()
+                asyncio.run(
+                    payments.handle_commit_payment(
+                        ctx,
+                        SENDER,
+                        self._commit(),
+                        memory=self.store,
+                        payment_store=store,
+                        agent_wallet_address="fetch1agentwallet",
+                        plan_builder=fake_plan,
+                    )
+                )
+                if attempt == 0:
+                    self.assertIn("CompletePayment", ctx.types())
+                else:
+                    self.assertIn("CancelPayment", ctx.types())
+                    self.assertNotIn("CompletePayment", ctx.types())
+        self.assertEqual(len(plans), 1, "one tx must not generate two plans")
+        self.assertEqual(verify.await_count, 1, "duplicate must not re-verify")
+
+    def test_reject_payment_is_graceful_and_never_nags(self) -> None:
+        store, _uid = self._store_with_request()
+        ctx = FakePaymentCtx()
+        asyncio.run(
+            payments.handle_reject_payment(
+                ctx,
+                SENDER,
+                payments.RejectPayment(reason="changed my mind"),
+                memory=self.store,
+                payment_store=store,
+            )
+        )
+        self.assertEqual(ctx.types(), ["ChatMessage"])
+        text = ctx.sent[0][1].content[0].text
+        self.assertTrue(text.startswith("Remy"))
+        self.assertIn("No problem", text)
+
+
+class WeekPlanGeneratorTests(unittest.TestCase):
+    def test_generator_builds_seven_days_weekend_and_pet_notes(self) -> None:
+        today = date.today()
+        hours = []
+        days = []
+        for offset in range(7):
+            day = today + __import__("datetime").timedelta(days=offset)
+            days.append(
+                {
+                    "date": day.isoformat(),
+                    "temp_max": 31.0,
+                    "temp_min": 26.0,
+                    "precip_prob": 20.0,
+                    "uv_max": 6.0,
+                    "wind_max": 10.0,
+                }
+            )
+            for hour in range(6, 23):
+                hours.append(
+                    {
+                        "time": f"{day.isoformat()}T{hour:02d}:00",
+                        "temp_c": 27.0,
+                        "precip_prob": 10,
+                        "uv": 3.0,
+                        "wind_kmh": 5.0,
+                    }
+                )
+        weather = {"ok": True, "hours": hours, "days": days}
+
+        async def fake_week_complete(*_a, **_k):
+            return fake_llm_timeout()
+
+        with patch.object(week_plan, "geocode_city", fake_geocode), \
+             patch.object(week_plan, "fetch_week_weather", AsyncMock(return_value=weather)), \
+             patch.object(week_plan, "tavily_search", fake_tavily), \
+             patch.object(week_plan, "complete", fake_week_complete):
+            result = asyncio.run(
+                week_plan.generate(
+                    "plan my week in Singapore",
+                    city_hint="Singapore",
+                    pet_line="Mochi: deworming due in 2 days",
+                    pet_known=True,
+                    today=today,
+                )
+            )
+        reply = result["reply"]
+        self.assertTrue(reply.startswith("Remy Plus"))
+        self.assertEqual(reply.count("🗓"), 7)
+        self.assertIn("best outdoors 07:00–09:00", reply)
+        self.assertIn("🎪 Weekend:", reply)
+        self.assertIn("https://example.com/market", reply)
+        self.assertIn("🐾 Pet: Mochi", reply)
+        self.assertIn("fallback", reply)
+        self.assertLess(result["elapsed_ms"], 20000)
+
+    def test_no_city_does_not_build_or_charge(self) -> None:
+        result = asyncio.run(week_plan.generate("plan my week"))
+        self.assertIn("which city", result["reply"].lower())
+        self.assertEqual(result["city"], "")
 
 
 class IntentTests(unittest.TestCase):

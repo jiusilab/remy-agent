@@ -37,6 +37,7 @@ from intent import (
     INTENT_HELP,
     INTENT_RECALL,
     INTENT_REMEMBER,
+    INTENT_WEEK_PLAN,
     classify_intent,
     extract_city_intent,
 )
@@ -443,7 +444,7 @@ def _host(url: str) -> str:
 # Intent handlers
 # --------------------------------------------------------------------------
 def help_text() -> str:
-    return (
+    text = (
         "Remy · what I can do\n"
         "• Brief: \"I'm in Singapore with my corgi Mochi — what should we watch out "
         "for today?\" I fetch live weather, nearby events and news on your topics, then "
@@ -456,6 +457,18 @@ def help_text() -> str:
         "I never store your agent address, and I don't give medical, mental-health or "
         "vet advice — for symptoms, please see a vet or doctor."
     )
+    # Optional paid add-on line (TASK.md #6: help/intro only, never the brief).
+    try:
+        from payments import fixed_amount, payment_enabled
+
+        if payment_enabled():
+            text += (
+                f"\n• Optional: say \"plan my week\" for Remy Plus "
+                f"({fixed_amount()} testnet FET)."
+            )
+    except Exception:  # noqa: BLE001 - help must work even if payments are broken
+        pass
+    return text
 
 
 def _city_prompt() -> str:
@@ -983,6 +996,23 @@ async def run_pipeline(
         reply = render_remember(store, uid, text, today=today)
         if background is not None:
             background.append((store, uid, text, reply))
+        return _done(reply)
+
+    if intent == INTENT_WEEK_PLAN:
+        # Optional paid add-on. The live agent intercepts this intent before the
+        # pipeline so it can send RequestPayment in the chat session; this branch
+        # keeps local runs (scripts/try_local.py) and tests honest and explains
+        # the add-on without ever charging.
+        try:
+            from payments import disabled_text, offer_text, payment_enabled
+
+            reply = offer_text() if payment_enabled() else disabled_text()
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.warning("week-plan offer unavailable: %s", type(exc).__name__)
+            reply = disabled_text() if "disabled_text" in locals() else (
+                "Remy · the optional Remy Plus add-on isn't available right now. "
+                "Your free daily brief still works — ask me for one any time."
+            )
         return _done(reply)
 
     # --- pet opt-in bookkeeping ---------------------------------------
