@@ -1,7 +1,42 @@
 # STATUS
 
-**Last updated:** 2026-12-14 · pi (auto-coder) — optional Remy Plus paid add-on
-(official Fetch.ai Agent Payment Protocol, testnet only; free brief unchanged)
+**Last updated:** 2026-12-17 · pi (auto-coder) — fix3: sample brief on intro
+(from peer review @duc-34 on Merry Shipmas)
+
+## fix3 · Show a sample brief on intro — DONE (local commit only, not pushed)
+
+**Why.** Peer reviewer @duc-34 had no ASI:One account, could only tap "what do you do",
+and therefore never saw what Remy actually produces. The suggestion: show a sample brief
+right away.
+
+**What changed.**
+
+1. `agent/pipeline.py` — new `sample_brief()`: a static, clearly labelled example brief
+   (first line `Remy · here's what a brief looks like (sample)`) for an imagined user in
+   Singapore with a corgi Mochi, Saturday hike at MacRitchie, AI news and a pollen allergy.
+   Sections: Weather to watch · Nearby (examples, no URLs) · Your topics · Mochi (heartworm
+   dose reminder only, no vet advice), then a `Why it's personal: I remembered …` line,
+   a sample-only note, the `Try: "I'm in Singapore with my corgi Mochi …"` how-to-start
+   line, and one compressed capabilities line (remember / forget / pets opt-in / no
+   medical-vet advice). 907 chars, no LLM, no network, instant. `help_text()` returns it;
+   the optional Remy Plus line logic is unchanged (still help-only).
+2. New help phrasings (`agent/intent.py`): "what do you do", "what are you", "who are
+   you", "what is remy", "what is this", "how does this work", "tell me about
+   yourself", "你是做什么的", "你是谁" — with or without `?`/trailing punctuation. A real
+   ask that merely starts with one of these ("what do you do for my corgi Mochi?") stays
+   a brief.
+3. New user, no city anywhere: when the brief path would answer `_city_prompt()` and the
+   user has **zero** stored facts (or memory is off), the same `sample_brief()` is
+   returned instead. Returning users without a city still get the short ask (now with the
+   `Try:` line).
+
+**Unchanged:** city priority, pets opt-in, payments, telemetry, ack/SLA timeouts, extractor.
+
+**Tests.** `/opt/remy/.venv/bin/python -m unittest test_smoke` → **87 tests, all pass**
+(79 → 87). New: intro phrasing classification (help vs brief), "what do you do?" → sample
+with `Try:`, "你是做什么的" → help, new user no-city → sample, returning user no-city →
+short ask, memory-off → sample, `help` performs no LLM/geo/weather/Tavily call and finishes
+in < 50 ms, sample stays under 1200 chars and contains no URLs.
 
 ## v4 · Optional paid add-on: Remy Plus · week-ahead plan — DONE (local commits only, not pushed)
 

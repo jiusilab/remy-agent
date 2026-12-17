@@ -106,9 +106,10 @@ template fallback rather than silence.
 | `remember` | "remember that I'm allergic to pollen", "I live in Singapore" | written to memory, confirmed |
 | `recall` | "what do you remember about me" | numbered list, deletable |
 | `forget` | "forget 2", "forget everything" | delete by number or all |
-| `help` | "help", "what can you do" | short capability card |
+| `help` | "help", "what can you do", "what do you do", "who are you", "你是做什么的" | static **sample brief** (what Remy produces), memory and how to start |
 
-Every reply's first line starts with `Remy`.
+Every reply's first line starts with `Remy`. A brand-new user who asks for a brief without
+naming a city gets the same sample brief instead of an empty question.
 
 ## Memory and privacy
 

@@ -262,16 +262,106 @@ class ReplyShapeTests(RemyTestBase):
         self.assertEqual(wx.call_count, 1)
         self.assertEqual(tav.call_count, 2, "nearby + topics searches expected")
 
-    def test_no_city_gets_a_short_question_not_silence(self) -> None:
+    def test_no_city_from_a_new_user_gets_the_sample_brief(self) -> None:
+        # Peer feedback @duc-34: show what Remy produces right away.
         reply = asyncio.run(self._ask("what should I watch out for today?"))
         self.assertTrue(reply.startswith("Remy"))
-        self.assertIn("city", reply.lower())
-        self.assertLess(len(reply), 400)
+        self.assertIn("sample", reply.lower())
+        self.assertIn("sample", reply.splitlines()[0].lower())
+        self.assertIn("Try:", reply)
+        self.assertLess(len(reply), 1200)
 
     def test_help_intent(self) -> None:
         reply = asyncio.run(self._ask("help"))
         self.assertTrue(reply.startswith("Remy"))
-        self.assertIn("Forget", reply)
+        self.assertIn("sample", reply.lower())
+        self.assertIn("Try:", reply)
+        self.assertIn("forget", reply.lower())
+
+
+class SampleBriefTests(RemyTestBase):
+    """Peer feedback @duc-34: show a sample brief, instantly and offline."""
+
+    def test_what_do_you_do_returns_the_sample_brief(self) -> None:
+        reply = asyncio.run(self._ask("what do you do?"))
+        self.assertTrue(reply.startswith("Remy"))
+        self.assertIn("sample", reply.lower())
+        self.assertIn("Try:", reply)
+        self.assertIn("Mochi", reply)
+
+    def test_sample_marks_itself_as_sample_and_shows_memory(self) -> None:
+        reply = asyncio.run(self._ask("你是谁"))
+        self.assertTrue(reply.startswith("Remy"))
+        self.assertIn("sample", reply.lower())
+        self.assertIn("Why it's personal", reply)
+        self.assertIn("Singapore", reply)
+        self.assertIn("pollen", reply)
+        # No fake links, and the how-to-start line is last-but-one before the
+        # compressed capabilities line.
+        self.assertNotIn("http", reply)
+        self.assertLessEqual(len(reply), 1200)
+
+    def test_help_does_no_network_or_llm_call_and_is_instant(self) -> None:
+        calls: list[str] = []
+
+        async def spy_llm(*_a, **_k):
+            calls.append("llm")
+            return fake_llm_ok()
+
+        async def spy_geo(*_a, **_k):
+            calls.append("geocode")
+            return await fake_geocode("x")
+
+        async def spy_wx(*_a, **_k):
+            calls.append("weather")
+            return await fake_weather({})
+
+        async def spy_tavily(*_a, **_k):
+            calls.append("tavily")
+            return await fake_tavily("q")
+
+        started = time.perf_counter()
+        with patch.object(pipeline, "complete", spy_llm), \
+             patch.object(extract, "complete", spy_llm), \
+             patch.object(pipeline, "geocode_city", spy_geo), \
+             patch.object(pipeline, "fetch_weather", spy_wx), \
+             patch.object(pipeline, "tavily_search", spy_tavily):
+            reply = asyncio.run(
+                agent.handle_user_query(
+                    "what do you do?", sender=SENDER, track_usage=False,
+                    memory=self.store, run_background=True,
+                )
+            )
+        elapsed_ms = (time.perf_counter() - started) * 1000
+        self.assertTrue(reply.startswith("Remy"))
+        self.assertEqual(calls, [], "help must not hit the LLM or the network")
+        self.assertLess(elapsed_ms, 50.0, f"help took {elapsed_ms:.1f} ms")
+
+    def test_sample_brief_is_shared_by_help_and_new_users(self) -> None:
+        help_reply = asyncio.run(self._ask("help"))
+        new_user = asyncio.run(self._ask("what should I watch out for today?"))
+        # Help is the same sample brief (it may add the optional Remy Plus line).
+        self.assertTrue(help_reply.startswith(new_user))
+        self.assertEqual(pipeline.sample_brief(), new_user)
+
+    def test_memory_off_brief_without_city_gets_the_sample(self) -> None:
+        reply = asyncio.run(
+            agent.handle_user_query(
+                "what should I watch out for today?", sender=SENDER,
+                track_usage=False, memory=None,
+            )
+        )
+        self.assertTrue(reply.startswith("Remy"))
+        self.assertIn("Try:", reply)
+        self.assertIn("sample", reply.lower())
+
+    def test_returning_user_without_city_still_gets_the_short_ask(self) -> None:
+        uid = self.store.uid_for(SENDER)
+        self.store.upsert_fact(uid, kind="interest", subject="ai", value="AI news")
+        reply = asyncio.run(self._ask("what should I watch out for today?"))
+        self.assertIn("which city are you in?", reply)
+        self.assertNotIn("here's what a brief looks like", reply)
+        self.assertLess(len(reply), 400)
 
 
 class FallbackTests(RemyTestBase):
@@ -873,14 +963,23 @@ class CityPriorityTests(RemyTestBase):
         self.assertIn("Daily brief for Singapore", reply)
         self.assertNotIn("ASI:One location", reply)
 
-    def test_no_city_anywhere_gets_a_short_warm_ask(self) -> None:
+    def test_no_city_anywhere_gets_the_sample_brief_for_a_new_user(self) -> None:
+        reply = ask_sync(self, "@remy-brief what should I watch out for today?")
+        self.assertTrue(reply.startswith("Remy"))
+        self.assertIn("Try:", reply)
+        self.assertIn("sample", reply.lower())
+        first = reply.splitlines()[0]
+        self.assertNotIn("I need a city first", first)
+        self.assertEqual(self.store.all_facts(self.store.uid_for(SENDER)), [])
+
+    def test_returning_user_without_city_gets_the_short_ask(self) -> None:
+        uid = self.store.uid_for(SENDER)
+        self.store.upsert_fact(uid, kind="interest", subject="ai", value="AI news")
         reply = ask_sync(self, "@remy-brief what should I watch out for today?")
         self.assertTrue(reply.startswith("Remy"))
         self.assertIn("which city are you in?", reply)
-        first = reply.splitlines()[0]
-        self.assertNotIn("I need a city first", first)
-        self.assertLess(len(reply), 300)
-        self.assertEqual(self.store.all_facts(self.store.uid_for(SENDER)), [])
+        self.assertNotIn("here's what a brief looks like", reply)
+        self.assertLess(len(reply), 400)
 
     def test_extractor_never_sees_platform_text(self) -> None:
         seen: list[str] = []
@@ -1339,11 +1438,42 @@ class IntentTests(unittest.TestCase):
             "forget everything": "forget",
             "remember that I'm allergic to pollen": "remember",
             "help": "help",
+            "what do you do?": "help",
+            "你是做什么的": "help",
             "I'm in Singapore, what's up today?": "brief",
             "随便说点什么": "brief",
         }
         for text, expected in cases.items():
             self.assertEqual(intent.classify_intent(text), expected, text)
+
+    def test_intro_phrasings_are_help(self) -> None:
+        for text in (
+            "hi",
+            "hello?",
+            "help",
+            "what can you do?",
+            "what do you do",
+            "what do you do?",
+            "What do you do??",
+            "what are you?",
+            "who are you",
+            "what is remy",
+            "what is this?",
+            "how does this work",
+            "tell me about yourself",
+            "你是做什么的",
+            "你是做什么的？",
+            "你是谁",
+            "你是谁?",
+        ):
+            self.assertEqual(intent.classify_intent(text), "help", text)
+        # Real asks that merely start with an intro phrase stay briefs.
+        for text in (
+            "what do you do for my corgi Mochi?",
+            "what is this weather like in Singapore",
+            "who are you hiking with in Lisbon?",
+        ):
+            self.assertEqual(intent.classify_intent(text), "brief", text)
 
     def test_city_extraction(self) -> None:
         self.assertEqual(intent.extract_city("I'm in Singapore with my corgi"), "Singapore")

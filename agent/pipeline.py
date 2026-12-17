@@ -443,27 +443,45 @@ def _host(url: str) -> str:
 # --------------------------------------------------------------------------
 # Intent handlers
 # --------------------------------------------------------------------------
-def help_text() -> str:
+# Static sample brief (peer feedback @duc-34, Merry Shipmas): reviewers without an
+# ASI:One account only tapped "what do you do" and never saw what Remy produces.
+# Zero LLM, zero network: an instant, clearly labelled example.
+SAMPLE_BRIEF_TRY = (
+    'Try: "I\'m in Singapore with my corgi Mochi — what should we watch out for '
+    'today?" — or tell me your city.'
+)
+
+
+def sample_brief() -> str:
+    """Clearly labelled example brief for help/intro and brand-new users."""
     text = (
-        "Remy · what I can do\n"
-        "• Brief: \"I'm in Singapore with my corgi Mochi — what should we watch out "
-        "for today?\" I fetch live weather, nearby events and news on your topics, then "
-        "write a short brief.\n"
-        "• Remember: \"remember that I'm allergic to pollen\" or \"Amy's birthday is "
-        "20 Dec\". Say \"what do you remember about me\" to see the list.\n"
-        "• Forget: \"forget 2\" (by number) or \"forget everything\".\n"
-        "• Pets: tell me about your dog or cat and I'll ask once before saving vaccine "
-        "or deworming dates, then remind you when they're due.\n"
-        "I never store your agent address, and I don't give medical, mental-health or "
-        "vet advice — for symptoms, please see a vet or doctor."
+        "Remy · here's what a brief looks like (sample)\n"
+        "Sample user: Singapore · corgi Mochi · Saturday hike at MacRitchie · "
+        "follows AI news · pollen allergy\n"
+        "🌤 Weather to watch: afternoon showers from ~2pm — go early for Saturday's "
+        "hike; hot midday for Mochi's walk, check the pavement first.\n"
+        "📍 Nearby (example): a weekend market with a pet-friendly lawn; a night "
+        "walk along the water.\n"
+        "📰 Your topics (example): AI news — open-model tooling keeps getting cheaper.\n"
+        "🐾 Mochi (example): heartworm dose due in 3 days — reminder only, no vet advice.\n"
+        "Why it's personal: I remembered Singapore, Mochi, your Saturday hike and "
+        "pollen allergy from earlier chats.\n"
+        "(Sample only — ask me for today and I'll fetch live weather, events and news.)\n"
+        + SAMPLE_BRIEF_TRY + "\n"
+        "Remember / forget anything you tell me · pets opt-in · no medical or vet advice."
     )
+    return text
+
+
+def help_text() -> str:
+    text = sample_brief()
     # Optional paid add-on line (TASK.md #6: help/intro only, never the brief).
     try:
         from payments import fixed_amount, payment_enabled
 
         if payment_enabled():
             text += (
-                f"\n• Optional: say \"plan my week\" for Remy Plus "
+                f"\nOptional: say \"plan my week\" for Remy Plus "
                 f"({fixed_amount()} testnet FET)."
             )
     except Exception:  # noqa: BLE001 - help must work even if payments are broken
@@ -471,12 +489,18 @@ def help_text() -> str:
     return text
 
 
-def _city_prompt() -> str:
-    """Warm, one-line ask. Only used when NO source has a city (live bug fix)."""
+def _city_prompt(is_new_user: bool = False) -> str:
+    """
+    Warm, one-line ask. Only used when NO source has a city (live bug fix).
+    A brand-new user (no stored facts at all) gets the sample brief instead, so
+    the first thing they see is what Remy actually produces.
+    """
+    if is_new_user:
+        return sample_brief()
     return (
         "Remy · happy to help — which city are you in? "
         "Say something like \"I'm in Singapore\" and I'll pull today's weather, "
-        "what's on nearby and a bit of news."
+        "what's on nearby and a bit of news.\n" + SAMPLE_BRIEF_TRY
     )
 
 
@@ -644,12 +668,15 @@ async def handle_brief(
     pet_names: list[str] | None = None,
     today: date | None = None,
     platform_city: str = "",
+    is_new_user: bool = False,
 ) -> dict[str, Any]:
     """
     Full brief. Returns {reply, llm, elapsed_ms, city, city_source, degraded}.
 
     `city_hint` is the remembered city (user's own earlier words); `platform_city`
     is what ASI:One supplied. The user's current message wins over both.
+    `is_new_user` (no stored facts, or memory off) turns the no-city ask into the
+    static sample brief.
     """
     started = time.perf_counter()
     today = today or date.today()
@@ -661,7 +688,7 @@ async def handle_brief(
 
     if not city_query:
         return {
-            "reply": _city_prompt(),
+            "reply": _city_prompt(is_new_user=is_new_user),
             "llm": None,
             "elapsed_ms": int((time.perf_counter() - started) * 1000),
             "city": "",
@@ -1037,9 +1064,13 @@ async def run_pipeline(
     pet_line = ""
     pet_known = False
     city_hint = ""
+    # New user = nothing stored at all (or memory off): the no-city path shows
+    # the sample brief instead of a bare question.
+    is_new_user = True
     if store:
         try:
             recalled = store.recall_for_prompt(uid, today=today)
+            is_new_user = not store.all_facts(uid)
             memory_facts = [f"{f['kind']}: {f['value']}" for f in recalled]
             memory_lines = [describe_fact(f) for f in recalled]
             home = next((f for f in recalled if f["kind"] == "home_city"), None)
@@ -1068,6 +1099,7 @@ async def run_pipeline(
             pet_names=pet_names,
             today=today,
             platform_city=inbound.platform_city,
+            is_new_user=is_new_user,
         )
     except Exception as exc:  # noqa: BLE001 - last line of defence
         LOGGER.error("pipeline error: %s", type(exc).__name__)

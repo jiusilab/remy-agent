@@ -62,7 +62,20 @@ _REMEMBER_PATTERNS = (
 _HELP_PATTERNS = (
     r"^\s*(help|what can you do|how do you work|commands)\??\s*$",
     r"^\s*(help|commands)\b",
+    # "what do you do" style intros (peer review @duc-34). Trailing punctuation
+    # and question marks are allowed; the whole message must be just the ask.
+    r"^\s*what (do|can) you do\b[\s?!.,。？]*$",
+    r"^\s*what are you\b[\s?!.,。？]*$",
+    r"^\s*who are you\b[\s?!.,。？]*$",
+    r"^\s*what(?:'s| is) remy\b[\s?!.,。？]*$",
+    r"^\s*what(?:'s| is) this\b[\s?!.,。？]*$",
+    r"^\s*how does (?:this|it) work\b[\s?!.,。？]*$",
+    r"^\s*tell me about (?:yourself|remy)\b[\s?!.,。？]*$",
+    r"^\s*(?:hi|hello|hey|yo)\b[\s?!.,。]*ask remy[\s?!.,。]*$",
     r"你(能|会)(做|干)什么",
+    r"^\s*你是做什么的?\s*[?!.,。？]*$",
+    r"^\s*你是谁\s*[?!.,。？]*$",
+    r"^\s*你是什么\s*[?!.,。？]*$",
     r"^\s*你好?\s*\??$",
     r"^\s*(hi|hello|hey|yo)\s*[!.?]*\s*$",
 )
