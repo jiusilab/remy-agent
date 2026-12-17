@@ -86,6 +86,39 @@ def fake_llm_timeout(**_: object) -> dict:
     }
 
 
+def make_chat_llm(text: str = "Remy · Got it — tell me what's on your mind."):
+    """Return a zero-arg fake LLM with chat-shaped text and normal usage."""
+    def _llm() -> dict:
+        return {**fake_llm_ok(), "text": text}
+    return _llm
+
+
+def make_varying_chat_llm():
+    counter = {"n": 0}
+
+    def _llm() -> dict:
+        counter["n"] += 1
+        return {
+            **fake_llm_ok(),
+            "text": f"Remy · Reply {counter['n']} — noted, tell me more.",
+        }
+    return _llm
+
+
+def make_extract_llm(city: str = "Lisbon", reason: str = "mentioned Alfama",
+                     home: bool = False, extra: dict | None = None):
+    """Return a zero-arg fake extractor that proposes an inferred city guess."""
+    payload = {
+        "upsert": (extra or {}).get("upsert", []),
+        "delete": (extra or {}).get("delete", []),
+        "city_guess": {"city": city, "reason": reason, "home": home},
+    }
+
+    def _llm() -> dict:
+        return {**fake_llm_ok(), "text": json.dumps(payload)}
+    return _llm
+
+
 async def fake_geocode(name: str) -> dict:
     return {
         "ok": True,
@@ -190,6 +223,7 @@ class RemyTestBase(unittest.TestCase):
     def setUp(self) -> None:
         self._orig_env = dict(os.environ)
         self.telemetry.calls.clear()
+        fake_tavily.calls.clear()
         self._tmp = tempfile.TemporaryDirectory()
         self.dir = Path(self._tmp.name)
         os.environ["REMY_DATA_DIR"] = str(self.dir)
@@ -221,16 +255,16 @@ class RemyTestBase(unittest.TestCase):
         os.environ.update(self._orig_env)
         agent.reset_memory()
 
-    async def _ask(self, text: str, *, llm=fake_llm_ok, sender: str = SENDER) -> str:
-        real = llm_client.complete
-
+    async def _ask(self, text: str, *, llm=fake_llm_ok, sender: str = SENDER,
+                   extract_llm=None) -> str:
         async def fake_complete(*args, **kwargs):
             return llm()
 
+        async def fake_extract_complete(*args, **kwargs):
+            return (extract_llm or llm)()
+
         with patch.object(pipeline, "complete", fake_complete), \
-             patch.object(extract, "complete", fake_complete):
-            if llm is not real:
-                pass
+             patch.object(extract, "complete", fake_extract_complete):
             return await agent.handle_user_query(
                 text, sender=sender, track_usage=False, memory=self.store,
                 run_background=True,
@@ -262,14 +296,17 @@ class ReplyShapeTests(RemyTestBase):
         self.assertEqual(wx.call_count, 1)
         self.assertEqual(tav.call_count, 2, "nearby + topics searches expected")
 
-    def test_no_city_from_a_new_user_gets_the_sample_brief(self) -> None:
-        # Peer feedback @duc-34: show what Remy produces right away.
-        reply = asyncio.run(self._ask("what should I watch out for today?"))
+    def test_no_city_from_a_new_user_gets_a_chat_reply_not_the_sample(self) -> None:
+        # fix4: a first real message without a city chats naturally and adds one
+        # short hint on how to see the sample brief.
+        reply = asyncio.run(self._ask(
+            "what should I watch out for today?", llm=make_chat_llm()
+        ))
         self.assertTrue(reply.startswith("Remy"))
-        self.assertIn("sample", reply.lower())
-        self.assertIn("sample", reply.splitlines()[0].lower())
-        self.assertIn("Try:", reply)
-        self.assertLess(len(reply), 1200)
+        self.assertNotIn("here's what a brief looks like", reply)
+        self.assertNotIn("Try:", reply)
+        self.assertIn('Say "what do you do" to see a sample brief.', reply)
+        self.assertLess(len(reply), 900)
 
     def test_help_intent(self) -> None:
         reply = asyncio.run(self._ask("help"))
@@ -337,10 +374,11 @@ class SampleBriefTests(RemyTestBase):
         self.assertEqual(calls, [], "help must not hit the LLM or the network")
         self.assertLess(elapsed_ms, 50.0, f"help took {elapsed_ms:.1f} ms")
 
-    def test_sample_brief_is_shared_by_help_and_new_users(self) -> None:
-        # fix3b: "new user" = first-ever turn (no turns recorded for them yet).
-        new_user = asyncio.run(self._ask("what should I watch out for today?"))
-        self.assertEqual(pipeline.sample_brief(), new_user)
+    def test_sample_brief_is_shared_by_help_and_first_greeting(self) -> None:
+        # fix4: a first-ever greeting/empty turn still gets the sample brief;
+        # first real content goes to chat instead.
+        new_user = asyncio.run(self._ask("hi"))
+        self.assertTrue(new_user.startswith(pipeline.sample_brief()))
         # Help uses the same sample brief on any turn; it may add the Remy Plus line.
         later_uid = self.store.uid_for("agent1qsecondsmoketestuser")
         self.store.add_turn(later_uid, "intent=brief reply_chars=120")
@@ -349,26 +387,38 @@ class SampleBriefTests(RemyTestBase):
         )
         self.assertTrue(help_reply.startswith(pipeline.sample_brief()))
 
-    def test_memory_off_brief_without_city_gets_the_sample(self) -> None:
-        reply = asyncio.run(
-            agent.handle_user_query(
-                "what should I watch out for today?", sender=SENDER,
-                track_usage=False, memory=None,
-            )
-        )
-        self.assertTrue(reply.startswith("Remy"))
-        self.assertIn("Try:", reply)
-        self.assertIn("sample", reply.lower())
+    def test_memory_off_no_city_message_gets_chat_and_sample_hint(self) -> None:
+        calls: list[int] = []
 
-    def test_returning_user_without_city_still_gets_the_short_ask(self) -> None:
+        async def chat_complete(*_a, **_k):
+            calls.append(1)
+            return make_chat_llm()()
+
+        with patch.object(pipeline, "complete", chat_complete):
+            reply = asyncio.run(
+                agent.handle_user_query(
+                    "what should I watch out for today?", sender=SENDER,
+                    track_usage=False, memory=None,
+                )
+            )
+        self.assertTrue(reply.startswith("Remy"))
+        self.assertEqual(len(calls), 1)
+        self.assertIn('Say "what do you do" to see a sample brief.', reply)
+        self.assertNotIn("here's what a brief looks like", reply)
+        self.assertNotIn("Try:", reply)
+
+    def test_returning_user_without_city_gets_chat_not_the_short_ask(self) -> None:
         uid = self.store.uid_for(SENDER)
         self.store.upsert_fact(uid, kind="interest", subject="ai", value="AI news")
         self.store.add_turn(uid, "intent=brief reply_chars=420")  # spoke before
-        reply = asyncio.run(self._ask("what should I watch out for today?"))
+        reply = asyncio.run(self._ask(
+            "what should I watch out for today?", llm=make_chat_llm()
+        ))
         self.assertIn("Remy", reply.splitlines()[0])
-        self.assertIn("city", reply.lower())
         self.assertNotIn("here's what a brief looks like", reply)
-        self.assertLess(len(reply), 400)
+        self.assertNotIn("which city", reply.lower())
+        self.assertNotIn(pipeline.CHAT_CITY_NUDGE, reply)  # turn 1, cap not reached
+        self.assertLess(len(reply), 900)
 
 
 class FirstContactTests(RemyTestBase):
@@ -379,45 +429,59 @@ class FirstContactTests(RemyTestBase):
     the user had zero stored facts.
     """
 
-    def test_first_turn_without_city_gets_the_sample(self) -> None:
+    def test_first_turn_without_city_gets_chat_and_a_one_time_sample_hint(self) -> None:
         uid = self.store.uid_for(SENDER)
         self.assertFalse(self.store.has_any_turn(uid), "fresh uid must be first contact")
-        reply = asyncio.run(self._ask("what should I watch out for today?"))
+        reply = asyncio.run(self._ask(
+            "what should I watch out for today?", llm=make_chat_llm()
+        ))
         self.assertTrue(reply.startswith("Remy"))
-        self.assertEqual(reply, pipeline.sample_brief())
-        self.assertIn("here's what a brief looks like", reply)
+        self.assertNotEqual(reply, pipeline.sample_brief())
+        self.assertNotIn("here's what a brief looks like", reply)
+        self.assertIn('Say "what do you do" to see a sample brief.', reply)
         self.assertTrue(self.store.has_any_turn(uid), "the turn must be recorded")
 
-    def test_second_turn_without_city_gets_a_short_ask_not_the_sample(self) -> None:
-        first = asyncio.run(self._ask("what should I watch out for today?"))
-        self.assertIn("here's what a brief looks like", first)
-        second = asyncio.run(self._ask("how about tomorrow then?"))
+    def test_greeting_on_first_turn_still_gets_the_sample(self) -> None:
+        reply = asyncio.run(self._ask("hi"))
+        self.assertTrue(reply.startswith(pipeline.sample_brief()))
+        self.assertIn("here's what a brief looks like", reply)
+
+    def test_second_turn_without_city_gets_chat_not_sample_or_repeated_ask(self) -> None:
+        llm = make_varying_chat_llm()
+        first = asyncio.run(self._ask("what should I watch out for today?", llm=llm))
+        self.assertIn('Say "what do you do" to see a sample brief.', first)
+        second = asyncio.run(self._ask("how about tomorrow then?", llm=llm))
         self.assertTrue(second.startswith("Remy"))
         self.assertNotIn("here's what a brief looks like", second)
         self.assertNotIn("(sample)", second.lower())
         self.assertNotIn("Sample user", second)
+        self.assertNotIn('Say "what do you do" to see a sample brief.', second)
+        self.assertNotIn("I need a city first", second)
         self.assertNotEqual(second, first)
-        self.assertLess(len(second), 300)
+        self.assertLess(len(second), 900)
         # Still zero facts: stored facts alone must never trigger the sample.
         self.assertEqual(self.store.all_facts(self.store.uid_for(SENDER)), [])
 
     def test_repeated_no_city_messages_vary_and_never_repeat_the_sample(self) -> None:
-        asyncio.run(self._ask("what should I watch out for today?"))  # first contact
+        llm = make_varying_chat_llm()
+        asyncio.run(self._ask("what should I watch out for today?", llm=llm))
         replies = [
-            asyncio.run(self._ask("and what about the week?"))
+            asyncio.run(self._ask("and what about the week?", llm=llm))
             for _ in range(4)
         ]
         for reply in replies:
             self.assertTrue(reply.startswith("Remy"), reply)
             self.assertNotIn("here's what a brief looks like", reply)
-            self.assertLess(len(reply), 300, reply)
-        self.assertGreaterEqual(len(set(replies)), 2, "phrasings must vary")
+            self.assertLess(len(reply), 900, reply)
+        self.assertGreaterEqual(len(set(replies)), 2, "chat replies should vary")
         for i in range(1, len(replies)):
             self.assertNotEqual(replies[i], replies[i - 1])
 
     def test_help_ask_on_a_later_turn_still_returns_the_sample(self) -> None:
-        asyncio.run(self._ask("what should I watch out for today?"))  # first contact
-        short = asyncio.run(self._ask("i still don't know what you do"))
+        asyncio.run(self._ask("what should I watch out for today?",
+                              llm=make_chat_llm()))  # first contact
+        short = asyncio.run(self._ask("i still don't know what you do",
+                                      llm=make_chat_llm()))
         self.assertNotIn("here's what a brief looks like", short)
         for ask in ("what do you do?", "help", "你是谁"):
             reply = asyncio.run(self._ask(ask))
@@ -425,8 +489,9 @@ class FirstContactTests(RemyTestBase):
             self.assertIn("here's what a brief looks like", reply, ask)
             self.assertTrue(reply.startswith(pipeline.sample_brief()), ask)
 
-    def test_complaint_wording_gets_a_plain_acknowledgement(self) -> None:
-        asyncio.run(self._ask("what should I watch out for today?"))
+    def test_complaint_wording_gets_ack_then_normal_chat(self) -> None:
+        asyncio.run(self._ask("what should I watch out for today?",
+                              llm=make_chat_llm()))
         for text in (
             "why do you keep sending the same thing",
             "this is the same reply again",
@@ -434,20 +499,27 @@ class FirstContactTests(RemyTestBase):
             "为什么总是一样的",
             "你好傻",
         ):
-            reply = asyncio.run(self._ask(text))
+            reply = asyncio.run(self._ask(
+                text, llm=make_chat_llm("Remy · Here's something a little different.")
+            ))
             self.assertTrue(reply.startswith("Remy"), text)
-            first = reply.splitlines()[0].lower()
-            self.assertRegex(first, r"fair|sorry|understand", text)
+            lines = [ln for ln in reply.splitlines() if ln.strip()]
+            self.assertRegex(lines[0].lower(), r"fair|sorry|understand", text)
+            # The plain one-sentence ack is followed by a normal chat reply.
+            self.assertIn("Here's something a little different.", reply, text)
             self.assertNotIn("here's what a brief looks like", reply, text)
-            self.assertIn("city", reply.lower(), text)
-            self.assertLess(len(reply), 300, text)
+            self.assertNotIn("city", reply.lower(), text)
+            self.assertLess(len(reply), 900, text)
 
     def test_complaint_about_repeats_names_the_reason(self) -> None:
-        asyncio.run(self._ask("what should I watch out for today?"))
-        reply = asyncio.run(self._ask("why did I get the same thing again?"))
+        asyncio.run(self._ask("what should I watch out for today?",
+                              llm=make_chat_llm()))
+        reply = asyncio.run(self._ask(
+            "why did I get the same thing again?", llm=make_chat_llm()
+        ))
         self.assertTrue(reply.startswith("Remy"))
         self.assertIn("repeating myself", reply)
-        self.assertIn("city", reply.lower())
+        self.assertNotIn("city", reply.lower())
 
     def test_complaint_detector_ignores_ordinary_messages(self) -> None:
         for text in (
@@ -459,12 +531,13 @@ class FirstContactTests(RemyTestBase):
             expected = pipeline.looks_like_complaint(text)
             self.assertEqual(expected, text == "为啥", text)
 
-    def test_all_city_replies_start_with_remy_and_stay_short(self) -> None:
-        asyncio.run(self._ask("what should I watch out for today?"))
+    def test_all_no_city_chat_replies_start_with_remy_and_stay_short(self) -> None:
+        llm = make_varying_chat_llm()
+        asyncio.run(self._ask("what should I watch out for today?", llm=llm))
         for text in ("then?", "why?", "again", "what should I do"):
-            reply = asyncio.run(self._ask(text))
+            reply = asyncio.run(self._ask(text, llm=llm))
             self.assertTrue(reply.startswith("Remy"), reply)
-            self.assertLess(len(reply), 300, reply)
+            self.assertLess(len(reply), 900, reply)
 
     def test_brief_with_a_city_on_a_later_turn_is_unaffected(self) -> None:
         asyncio.run(self._ask("hi"))
@@ -482,6 +555,230 @@ class FirstContactTests(RemyTestBase):
         self.assertTrue(self.store.has_any_turn(uid))
         # Other users are untouched.
         self.assertFalse(self.store.has_any_turn(self.store.uid_for("someone-else")))
+
+
+class ChatTests(RemyTestBase):
+    """fix4: no-city messages chat naturally, with real tool use and a hard cap."""
+
+    def test_no_city_message_calls_llm_not_city_ask_not_sample(self) -> None:
+        calls: list[str] = []
+        base = make_chat_llm("Remy · Good to meet you — what's on your mind?")
+
+        def spy_llm() -> dict:
+            calls.append("llm")
+            return base()
+
+        reply = asyncio.run(self._ask(
+            "tell me something interesting", llm=spy_llm, extract_llm=make_chat_llm()
+        ))
+        self.assertTrue(reply.startswith("Remy"))
+        self.assertGreaterEqual(len(calls), 1, "chat path must call the LLM")
+        self.assertIn("Good to meet you", reply)
+        self.assertNotIn("here's what a brief looks like", reply)
+        self.assertNotIn("which city", reply.lower())
+        self.assertNotIn("I need a city first", reply.lower())
+        self.assertIn(pipeline.CHAT_SAMPLE_HINT, reply)
+        self.assertIn("test-model · 1200 ms · 208.3 tok/s · 1750 tokens", reply)
+
+    def test_chat_repairs_missing_header_and_clips_long_body(self) -> None:
+        long_text = "Here is a very long thought. " + ("more words " * 120)
+        reply = asyncio.run(self._ask(
+            "say something", llm=make_chat_llm(long_text),
+            extract_llm=make_chat_llm(),
+        ))
+        first = reply.splitlines()[0]
+        self.assertTrue(first.startswith("Remy"), first)
+        self.assertLess(len(reply), 900, "chat body must be clipped to ~600 chars")
+
+    def test_city_nudge_frequency_is_capped(self) -> None:
+        llm = make_chat_llm("Remy · I'm with you on that.")
+        replies = [
+            asyncio.run(self._ask("just chatting about my day", llm=llm))
+            for _ in range(12)
+        ]
+        nudges = sum(r.count(pipeline.CHAT_CITY_NUDGE) for r in replies)
+        self.assertEqual(nudges, 2, "expected ~once per 5 turns in 12 turns")
+        self.assertTrue(all(r.count(pipeline.CHAT_CITY_NUDGE) <= 1 for r in replies))
+        for reply in replies[:5]:
+            self.assertNotIn(pipeline.CHAT_CITY_NUDGE, reply)
+        for reply in replies:
+            self.assertTrue(reply.startswith("Remy"))
+
+    def test_complaint_gets_plain_ack_then_normal_chat(self) -> None:
+        calls: list[str] = []
+        base = make_chat_llm("Remy · Here's a fresh idea: take a short walk.")
+        asyncio.run(self._ask("just chatting", llm=base, extract_llm=make_chat_llm()))
+
+        def spy_llm() -> dict:
+            calls.append("llm")
+            return base()
+
+        reply = asyncio.run(self._ask(
+            "why do you keep sending the same thing", llm=spy_llm,
+            extract_llm=make_chat_llm(),
+        ))
+        self.assertTrue(reply.startswith("Remy"))
+        self.assertRegex(reply.splitlines()[0].lower(), r"fair|sorry|understand")
+        self.assertIn("Here's a fresh idea: take a short walk.", reply)
+        self.assertGreaterEqual(len(calls), 1)
+        self.assertNotIn("city", reply.lower())
+
+    def test_topic_mention_runs_tavily_and_reply_has_link(self) -> None:
+        reply = asyncio.run(self._ask(
+            "I love F1 racing, any news?",
+            llm=make_chat_llm("Remy · The F1 season is heating up."),
+            extract_llm=make_chat_llm(),
+        ))
+        self.assertTrue(fake_tavily.calls, "topic mention must trigger Tavily")
+        self.assertIn("f1 racing", fake_tavily.calls[0]["query"].lower())
+        self.assertIn("https://example.com/market", reply)
+        self.assertTrue(reply.startswith("Remy"))
+        # The link must sit above the real badge.
+        self.assertIn("⚡ Nebius", reply.strip().splitlines()[-1])
+
+    def test_stored_interest_and_whats_new_runs_tavily(self) -> None:
+        uid = self.store.uid_for(SENDER)
+        self.store.upsert_fact(uid, kind="interest", subject="f1", value="F1 racing")
+        reply = asyncio.run(self._ask(
+            "what's new?", llm=make_chat_llm("Remy · Here's the latest."),
+            extract_llm=make_chat_llm(),
+        ))
+        self.assertTrue(fake_tavily.calls, "stored interest + news ask must search")
+        self.assertIn("f1 racing", fake_tavily.calls[0]["query"].lower())
+        self.assertIn("https://example.com/market", reply)
+
+    def test_chat_llm_timeout_falls_back_fast_with_remy_header(self) -> None:
+        started = time.perf_counter()
+        reply = asyncio.run(self._ask(
+            "just talk to me", llm=fake_llm_timeout,
+            extract_llm=make_chat_llm(),
+        ))
+        elapsed = time.perf_counter() - started
+        self.assertLess(elapsed, 15.0)
+        self.assertTrue(reply.startswith("Remy"))
+        self.assertIn("fallback", reply)
+        self.assertIn("no live model response", reply)
+        self.assertIn(pipeline.CHAT_SAMPLE_HINT, reply)
+
+    def test_chat_prompt_has_hard_rules(self) -> None:
+        prompt = pipeline.CHAT_SYSTEM_PROMPT.lower()
+        for needle in ("medical", "veterinary", "mental-health",
+                       "never claim live weather"):
+            self.assertIn(needle, prompt)
+
+
+class LocationGuessTests(RemyTestBase):
+    """fix4: inferred cities are pending, asked once, and only saved on yes."""
+
+    def _seed_guess(self, city: str = "Lisbon", home: bool = False) -> None:
+        asyncio.run(self._ask(
+            "I spent the morning wandering Alfama, the hills are steep",
+            llm=make_chat_llm("Remy · That sounds lovely."),
+            extract_llm=make_extract_llm(city=city, reason="mentioned Alfama", home=home),
+        ))
+
+    def test_inferred_guess_is_pending_and_never_used_for_weather(self) -> None:
+        self._seed_guess()
+        uid = self.store.uid_for(SENDER)
+        guess = self.store.get_location_guess(uid)
+        self.assertIsNotNone(guess)
+        self.assertEqual(guess["city"], "Lisbon")
+        self.assertEqual(guess["state"], "pending")
+        facts = self.store.all_facts(uid)
+        self.assertEqual([f for f in facts if f["kind"].endswith("_city")], [])
+        self.assertEqual(fake_tavily.calls, [])
+        # A weather ask on the next turn must NOT use the unconfirmed guess.
+        reply = asyncio.run(self._ask(
+            "what's the weather like?",
+            llm=make_chat_llm("Remy · I need a city for live weather."),
+            extract_llm=make_chat_llm(),
+        ))
+        self.assertNotIn("Daily brief for Lisbon", reply)
+        self.assertIn("Sounds like you might be in Lisbon — want me to use that for weather? (yes/no)", reply)
+        guess = self.store.get_location_guess(uid)
+        self.assertEqual(guess["state"], "asked")
+
+    def test_guess_asked_once_then_dropped_if_ignored(self) -> None:
+        self._seed_guess()
+        uid = self.store.uid_for(SENDER)
+        ask_line = "Sounds like you might be in Lisbon — want me to use that for weather? (yes/no)"
+        asked = asyncio.run(self._ask(
+            "what should I do this afternoon?",
+            llm=make_chat_llm("Remy · A slow walk sounds nice."),
+            extract_llm=make_chat_llm(),
+        ))
+        self.assertEqual(asked.count(ask_line), 1)
+        self.assertEqual(self.store.get_location_guess(uid)["state"], "asked")
+
+        ignored = asyncio.run(self._ask(
+            "maybe later", llm=make_chat_llm("Remy · No rush."),
+            extract_llm=make_chat_llm(),
+        ))
+        self.assertNotIn(ask_line, ignored)
+        self.assertIsNone(self.store.get_location_guess(uid))
+        facts = self.store.all_facts(uid)
+        self.assertEqual([f for f in facts if f["kind"].endswith("_city")], [])
+
+    def test_yes_saves_current_city_and_offers_brief(self) -> None:
+        self._seed_guess(home=False)
+        uid = self.store.uid_for(SENDER)
+        asyncio.run(self._ask(
+            "so what now?", llm=make_chat_llm(), extract_llm=make_chat_llm()
+        ))
+        reply = asyncio.run(self._ask(
+            "yes", llm=make_chat_llm(), extract_llm=make_chat_llm()
+        ))
+        self.assertTrue(reply.startswith("Remy"))
+        self.assertIn("saved", reply.lower())
+        self.assertIn("Lisbon", reply)
+        self.assertIn("brief", reply.lower())
+        kinds = {f["kind"]: f["value"] for f in self.store.all_facts(uid)}
+        self.assertEqual(kinds.get("current_city"), "Lisbon")
+        self.assertNotIn("home_city", kinds)
+        self.assertIsNone(self.store.get_location_guess(uid))
+        # Never asked again on later turns.
+        later = asyncio.run(self._ask(
+            "what should I watch out for today?",
+            llm=make_chat_llm(), extract_llm=make_chat_llm(),
+        ))
+        self.assertNotIn("want me to use that for weather", later)
+
+    def test_home_statement_guess_saves_home_city_on_yes(self) -> None:
+        self._seed_guess(home=True)
+        uid = self.store.uid_for(SENDER)
+        asyncio.run(self._ask(
+            "so what now?", llm=make_chat_llm(), extract_llm=make_chat_llm()
+        ))
+        asyncio.run(self._ask("yes", llm=make_chat_llm(), extract_llm=make_chat_llm()))
+        kinds = {f["kind"]: f["value"] for f in self.store.all_facts(uid)}
+        self.assertEqual(kinds.get("home_city"), "Lisbon")
+        self.assertNotIn("current_city", kinds)
+
+    def test_no_remembers_decline_and_never_asks_again(self) -> None:
+        self._seed_guess()
+        uid = self.store.uid_for(SENDER)
+        asyncio.run(self._ask(
+            "so what now?", llm=make_chat_llm(), extract_llm=make_chat_llm()
+        ))
+        denied = asyncio.run(self._ask(
+            "no", llm=make_chat_llm(), extract_llm=make_chat_llm()
+        ))
+        self.assertTrue(denied.startswith("Remy"))
+        self.assertIn("no problem", denied.lower())
+        self.assertTrue(self.store.is_city_declined(uid, "Lisbon"))
+        facts = self.store.all_facts(uid)
+        self.assertEqual([f for f in facts if f["kind"].endswith("_city")], [])
+
+        # Even if the extractor proposes Lisbon again, it is never re-asked.
+        later = asyncio.run(self._ask(
+            "I'm still thinking about Alfama",
+            llm=make_chat_llm("Remy · Lovely memory."),
+            extract_llm=make_extract_llm(city="Lisbon"),
+        ))
+        self.assertNotIn("want me to use that for weather", later)
+        self.assertIsNone(self.store.get_location_guess(uid))
+        facts = self.store.all_facts(uid)
+        self.assertEqual([f for f in facts if f["kind"].endswith("_city")], [])
 
 
 class FallbackTests(RemyTestBase):
@@ -765,6 +1062,20 @@ class FreshnessTests(unittest.TestCase):
     """Hark's v1 feedback #1: no May/July events in a December brief."""
 
     TODAY = date(2026, 12, 13)
+
+    def setUp(self) -> None:
+        fake_tavily.calls.clear()
+        self._patches = [
+            patch("pipeline.geocode_city", fake_geocode),
+            patch("pipeline.fetch_weather", fake_weather),
+            patch("pipeline.tavily_search", fake_tavily),
+        ]
+        for patcher in self._patches:
+            patcher.start()
+
+    def tearDown(self) -> None:
+        for patcher in self._patches:
+            patcher.stop()
 
     def test_stale_detection_examples(self) -> None:
         stale = [
@@ -1052,9 +1363,12 @@ class CityPriorityTests(RemyTestBase):
         lines = [ln for ln in reply.strip().splitlines() if ln.strip()]
         self.assertIn("ASI:One location", lines[-2])
         self.assertIn("⚡ Nebius", lines[-1])
-        # Never memory: no home_city, no current_city, nothing from platform.
-        facts = self.store.all_facts(self.store.uid_for(SENDER))
+        # Never memory: no home_city, no current_city, nothing from platform,
+        # and no inferred location guess either.
+        uid = self.store.uid_for(SENDER)
+        facts = self.store.all_facts(uid)
         self.assertEqual([f for f in facts if f["kind"].endswith("_city")], [])
+        self.assertIsNone(self.store.get_location_guess(uid))
 
     def test_user_stated_city_beats_memory_and_platform(self) -> None:
         uid = self.store.uid_for(SENDER)
@@ -1083,26 +1397,27 @@ class CityPriorityTests(RemyTestBase):
         self.assertIn("Daily brief for Singapore", reply)
         self.assertNotIn("ASI:One location", reply)
 
-    def test_no_city_anywhere_gets_the_sample_brief_for_a_new_user(self) -> None:
-        reply = ask_sync(self, "@remy-brief what should I watch out for today?")
+    def test_no_city_anywhere_gets_chat_for_a_new_user(self) -> None:
+        reply = ask_sync(self, "@remy-brief what should I watch out for today?",
+                         llm=make_chat_llm())
         self.assertTrue(reply.startswith("Remy"))
-        self.assertIn("Try:", reply)
-        self.assertIn("sample", reply.lower())
-        first = reply.splitlines()[0]
-        self.assertNotIn("I need a city first", first)
+        self.assertIn('Say "what do you do" to see a sample brief.', reply)
+        self.assertNotIn("here's what a brief looks like", reply)
+        self.assertNotIn("I need a city first", reply)
         self.assertEqual(self.store.all_facts(self.store.uid_for(SENDER)), [])
 
-    def test_returning_user_without_city_gets_the_short_ask(self) -> None:
+    def test_returning_user_without_city_gets_chat_not_the_short_ask(self) -> None:
         uid = self.store.uid_for(SENDER)
         self.store.upsert_fact(uid, kind="interest", subject="ai", value="AI news")
-        # fix3b: "returning" means they have spoken before (turns table), not
-        # merely that some facts are stored.
+        # "returning" means they have spoken before (turns table).
         self.store.add_turn(uid, "intent=brief reply_chars=420")
-        reply = ask_sync(self, "@remy-brief what should I watch out for today?")
+        reply = ask_sync(self, "@remy-brief what should I watch out for today?",
+                         llm=make_chat_llm())
         self.assertTrue(reply.startswith("Remy"))
-        self.assertIn("city", reply.lower())
         self.assertNotIn("here's what a brief looks like", reply)
-        self.assertLess(len(reply), 300)
+        self.assertNotIn("which city", reply.lower())
+        self.assertNotIn(pipeline.CHAT_CITY_NUDGE, reply)
+        self.assertLess(len(reply), 900)
 
     def test_extractor_never_sees_platform_text(self) -> None:
         seen: list[str] = []

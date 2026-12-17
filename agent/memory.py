@@ -104,6 +104,25 @@ CREATE TABLE IF NOT EXISTS turns (
     summary    TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_turns_uid ON turns(uid);
+
+CREATE TABLE IF NOT EXISTS location_guesses (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    uid          TEXT NOT NULL,
+    city         TEXT NOT NULL,
+    reason       TEXT,
+    is_home      INTEGER NOT NULL DEFAULT 0,
+    state        TEXT NOT NULL DEFAULT 'pending',
+    created_turn INTEGER NOT NULL DEFAULT 0,
+    asked_turn   INTEGER,
+    created_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_location_guesses_uid ON location_guesses(uid);
+
+CREATE TABLE IF NOT EXISTS chat_state (
+    uid            TEXT PRIMARY KEY,
+    turns          INTEGER NOT NULL DEFAULT 0,
+    last_city_nudge INTEGER NOT NULL DEFAULT 0
+);
 """
 
 
@@ -185,6 +204,11 @@ class MemoryStore:
     def _init_db(self) -> None:
         with self._connect() as conn:
             conn.executescript(_SCHEMA)
+            # Migrate pre-fix4 DBs: seed the monotonic turn counter from retained turns.
+            conn.execute(
+                "INSERT OR IGNORE INTO chat_state(uid, turns) "
+                "SELECT uid, COUNT(*) FROM turns GROUP BY uid"
+            )
 
     def uid_for(self, sender: str) -> str:
         return user_uid(sender, self.key)
@@ -275,6 +299,8 @@ class MemoryStore:
                 )
                 conn.execute("DELETE FROM pets WHERE uid=?", (uid,))
                 conn.execute("DELETE FROM turns WHERE uid=?", (uid,))
+                conn.execute("DELETE FROM location_guesses WHERE uid=?", (uid,))
+                conn.execute("DELETE FROM chat_state WHERE uid=?", (uid,))
             return "everything", n
 
         m = re.search(r"#?(\d+)", low)
@@ -417,6 +443,104 @@ class MemoryStore:
                 })
         return out
 
+    # -- location inference (confirm once before saving) ---------------
+    def add_location_guess(
+        self,
+        uid: str,
+        *,
+        city: str,
+        reason: str = "",
+        is_home: bool = False,
+        turn: int = 0,
+    ) -> bool:
+        """
+        Store a pending inferred city guess. Never used for weather until the
+        user confirms it. A guess that was already asked (or declined/dropped)
+        for the same city is never re-asked.
+        """
+        city = " ".join((city or "").split()).strip(" .,;:!?")
+        if len(city) < 2 or len(city) > 60:
+            return False
+        if not re.search(r"[A-Za-z\u00C0-\u024F\u4e00-\u9fff]", city):
+            return False
+        reason = " ".join((reason or "").split())[:160]
+        now = _utcnow()
+        low = city.lower()
+        with self._connect() as conn:
+            saved = conn.execute(
+                "SELECT value FROM facts WHERE uid=? AND kind IN ('home_city','current_city')",
+                (uid,),
+            ).fetchall()
+            if any((r["value"] or "").strip().lower() == low for r in saved):
+                return False
+            rows = conn.execute(
+                "SELECT * FROM location_guesses WHERE uid=? AND lower(city)=? ORDER BY id DESC",
+                (uid, low),
+            ).fetchall()
+            if any(r["state"] in ("asked", "declined", "dropped", "accepted") for r in rows):
+                return False
+            pending_same = [r for r in rows if r["state"] == "pending"]
+            if pending_same:
+                conn.execute(
+                    "UPDATE location_guesses SET reason=?, is_home=? WHERE id=?",
+                    (reason, 1 if is_home else 0, pending_same[0]["id"]),
+                )
+                return True
+            # A new guess replaces any older unresolved guess without asking twice.
+            conn.execute(
+                "UPDATE location_guesses SET state='dropped' "
+                "WHERE uid=? AND state IN ('pending','asked')",
+                (uid,),
+            )
+            conn.execute(
+                "INSERT INTO location_guesses "
+                "(uid, city, reason, is_home, state, created_turn, created_at) "
+                "VALUES (?, ?, ?, ?, 'pending', ?, ?)",
+                (uid, city[:60], reason, 1 if is_home else 0, int(turn), now),
+            )
+        return True
+
+    def get_location_guess(self, uid: str) -> dict[str, Any] | None:
+        """Latest pending or asked guess for this uid, or None."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM location_guesses WHERE uid=? "
+                "AND state IN ('pending','asked') ORDER BY id DESC LIMIT 1",
+                (uid,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def mark_location_guess_asked(self, uid: str, guess_id: int, *, turn: int = 0) -> bool:
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE location_guesses SET state='asked', asked_turn=? "
+                "WHERE id=? AND uid=? AND state='pending'",
+                (int(turn), int(guess_id), uid),
+            )
+            return cur.rowcount > 0
+
+    def resolve_location_guess(self, uid: str, guess_id: int, state: str) -> bool:
+        if state not in ("accepted", "declined", "dropped"):
+            return False
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE location_guesses SET state=? WHERE id=? AND uid=?",
+                (state, int(guess_id), uid),
+            )
+            return cur.rowcount > 0
+
+    def is_city_declined(self, uid: str, city: str) -> bool:
+        low = " ".join((city or "").split()).strip().lower()
+        if not low:
+            return False
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM location_guesses WHERE uid=? AND lower(city)=? "
+                "AND state='declined' LIMIT 1",
+                (uid, low),
+            ).fetchone()
+        return row is not None
+
     # -- turns --------------------------------------------------------
     def add_turn(self, uid: str, summary: str) -> None:
         text = " ".join((summary or "").split())[:240]
@@ -426,6 +550,11 @@ class MemoryStore:
             conn.execute(
                 "INSERT INTO turns (uid, created_at, summary) VALUES (?, ?, ?)",
                 (uid, _utcnow(), text),
+            )
+            conn.execute(
+                "INSERT INTO chat_state(uid, turns) VALUES (?, 1) "
+                "ON CONFLICT(uid) DO UPDATE SET turns = turns + 1",
+                (uid,),
             )
             conn.execute(
                 "DELETE FROM turns WHERE uid=? AND id NOT IN "
@@ -438,6 +567,16 @@ class MemoryStore:
         with self._connect() as conn:
             row = conn.execute("SELECT COUNT(*) FROM turns WHERE uid=?", (uid,)).fetchone()
         return int(row[0]) if row else 0
+
+    def chat_turn_count(self, uid: str) -> int:
+        """Monotonic number of turns ever recorded (not capped by retention)."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT turns FROM chat_state WHERE uid=?", (uid,)
+            ).fetchone()
+        if row is not None:
+            return int(row["turns"])
+        return self.turn_count(uid)
 
     def has_any_turn(self, uid: str) -> bool:
         """True once the user has completed at least one turn (first contact is over)."""
@@ -507,6 +646,46 @@ def parse_extraction(raw_text: str) -> dict[str, list[dict[str, Any]]]:
         if kind in KINDS and subject:
             out["delete"].append({"kind": kind, "subject": subject})
     return out
+
+
+_GUESS_JUNK = {
+    "", "unknown", "none", "n/a", "not provided", "asia", "europe", "usa",
+    "earth", "somewhere", "your city", "the city",
+}
+
+
+def parse_city_guess(raw_text: str) -> dict[str, Any] | None:
+    """
+    Parse the optional ``city_guess`` object from the extractor's JSON reply.
+    Returns {city, reason, is_home} or None. Kept separate from parse_extraction
+    so existing callers/tests of that function keep their exact shape.
+    """
+    text = (raw_text or "").strip()
+    if not text:
+        return None
+    if text.startswith("```"):
+        text = re.sub(r"^```[a-zA-Z]*\n?", "", text)
+        text = re.sub(r"\n?```$", "", text).strip()
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    try:
+        data = json.loads(text[start:end + 1])
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    guess = data.get("city_guess")
+    if not isinstance(guess, dict):
+        return None
+    city = " ".join(str(guess.get("city") or "").split()).strip(" .,;:!?")
+    if not (2 <= len(city) <= 60) or city.lower() in _GUESS_JUNK:
+        return None
+    if not re.search(r"[A-Za-z\u00C0-\u024F\u4e00-\u9fff]", city):
+        return None
+    reason = " ".join(str(guess.get("reason") or "").split())[:160]
+    is_home = bool(guess.get("home") or guess.get("is_home"))
+    return {"city": city, "reason": reason, "is_home": is_home}
 
 
 def apply_extraction(store: MemoryStore, uid: str, extraction: dict[str, Any],

@@ -1,7 +1,101 @@
 # STATUS
 
-**Last updated:** 2026-12-17 · pi (auto-coder) — fix3b: sample brief only on first
-contact or when asked (follow-up to @duc-34 fix)
+**Last updated:** 2026-12-17 · pi (auto-coder) — fix4: chat naturally without a city;
+infer location and confirm once before saving
+
+## fix4 · Chat naturally without a city; infer location, confirm once — DONE (local commit only, not pushed)
+
+**Owner's decision.** Remy must stop demanding a city. When the user gives none, it should
+chat naturally, learn from what they say, and — when their own words imply a city — offer
+it **once** and only save it on a yes. A city ask every turn made Remy read like a form.
+
+**What changed.**
+
+1. **New "chat" path for no-city messages** (`pipeline.handle_chat`, `CHAT_SYSTEM_PROMPT`).
+   - Replaces fix3b's short city ask. Persona: Remy, warm but restrained, ≤ ~600 chars,
+     first line starts with `Remy` (code repairs the header if the model forgets).
+   - Same Nebius model, same proxy, same real-usage badge (`model · ms · tok/s · tokens`).
+   - Personal: remembered facts + last few turn summaries go into the prompt.
+   - Hard rules in the system prompt: no medical / mental-health / vet advice or diagnosis
+     (symptoms → see a doctor or vet), never infer mental-health conditions, never claim
+     live weather without a city, never invent facts/links/prices.
+   - **No per-turn city demand.** A soft, code-added line
+     (`If you tell me your city, I can unlock live weather and nearby events.`) appears at
+     most once per ~5 turns, never together with a location-guess question. Unchanged:
+     explicit city → full brief; remembered city → brief; pets opt-in; payments; telemetry;
+     ChatAck; SLA.
+2. **Real tool use, not a Q&A wrapper.** `chat_search_query()` (code, no LLM): a message that
+   mentions an interest/topic, asks about news, or meets a stored interest together with a
+   "what's new" ask triggers **one Tavily search on that topic, in parallel with the LLM
+   prep**; 1–3 results (title + url) go into the prompt so the reply cites 1–2 with links.
+   If the model still drops the links, `_ensure_chat_links` appends up to 2 from the real
+   results — never an invented URL. Whole path stays under the 15 s guard; an LLM timeout
+   returns a short template reply that still starts with `Remy` and carries the `fallback`
+   badge (never hangs).
+3. **Complaint/meta wording** (same `looks_like_complaint` list as fix3b) now gets a plain
+   one-sentence acknowledgement as the first line, then a normal chat reply — no city line.
+4. **Sample brief rules.** Help/intro asks → sample on any turn. A first-ever turn that is
+   only a greeting/empty → sample. A first-ever turn with real content → chat plus one short
+   closing line `Say "what do you do" to see a sample brief.` (that hint appears only on the
+   first turn).
+5. **Location inference with confirm-once** (`memory.location_guesses`, `parse_city_guess`).
+   - The existing extractor prompt now also returns an optional
+     `"city_guess": {"city", "reason", "home"}`. It is fed **only the user's own words**
+     (never the assistant reply, the location line or platform metadata) and is asked to
+     infer from landmarks, neighbourhoods, local terms, local time/timezone or a home
+     statement — and to return `null` when the user already named a city.
+   - The guess is stored as a **pending** row. It is **never** written to `home_city` /
+     `current_city` and **never** used to fetch weather.
+   - The next reply adds one soft line:
+     `Sounds like you might be in <City> — want me to use that for weather? (yes/no)`
+     (inserted above the badge, so the badge stays the last line).
+   - `yes` → saved as `current_city` (or `home_city` when the user's words were a home
+     statement) + an offer of the brief. `no` → the decline is remembered for that city and
+     it is never asked about again (even if the extractor proposes it). Ignored → the guess
+     is dropped silently on the following turn, never re-asked. One ask per guess, ever.
+6. **Turn counter.** `memory.chat_state.turns` (monotonic, not capped by the 6-turn
+   retention window) drives first-contact and the 5-turn nudge cadence; existing DBs are
+   migrated by seeding it from retained turns.
+
+**Files:** `agent/pipeline.py` (chat path, guess confirm flow, topic search, nudge),
+`agent/memory.py` (`location_guesses`, `chat_state`, `parse_city_guess`, forget clears both),
+`agent/extract.py` (city_guess prompt + pending-only store), `agent/.env.example`
+(`CHAT_LLM_TIMEOUT_SECONDS`), `agent/test_smoke.py`, `docs/STATUS.md`.
+
+**Tests.** `cd agent && /opt/remy/.venv/bin/python test_smoke.py` → **111 tests, all pass**,
+fully offline (~2 s; 97 → 111). New `ChatTests`: no-city → LLM chat reply (not the city ask,
+not the sample); header repair + ~600-char clip; nudge capped at ~1 per 5 turns (12 turns →
+2 nudges, never in the first 5); complaint → ack + normal chat, no city line; topic mention →
+Tavily called and a real link in the reply above the badge; stored interest + "what's new" →
+Tavily; LLM timeout → fallback < 15 s that still starts with `Remy`; system prompt carries
+the medical/vet/weather rules. New `LocationGuessTests`: guess pending and never used for
+weather; asked exactly once and dropped if ignored; `yes` saves `current_city` (home
+statement → `home_city`) and stops asking; `no` remembered, never asked again; platform
+location never becomes a fact *and* never becomes a guess. Existing sample/city/priority
+tests were updated to the new behaviour (first greeting → sample, no-city → chat).
+
+**Live measurement** — 3 real no-city chat calls through the pipeline, live Nebius via
+`NEBIUS_PROXY` exactly as the app does (`deepseek-ai/DeepSeek-V4.1-Flash-1017-fast`,
+temp `NEBIUS_MODEL_ID`; no city anywhere in the prompts):
+
+| run | prompt (no city) | end-to-end | LLM latency | tokens | tok/s | reply | badge |
+|---|---|---|---|---|---|---|---|
+| 1 | "I had a long day and want to unwind tonight — any ideas?" | **2659 ms** | 2627 ms | 311 | 32.0 | 507 chars, chat | real |
+| 2 | "I'm trying to get back into reading — what makes a good evening routine?" | **1920 ms** | 1912 ms | 298 | 36.1 | 457 chars, chat | real |
+| 3 | "What's something small I can do to make tomorrow morning smoother?" | **1912 ms** | 1902 ms | 295 | 36.3 | 449 chars, chat | real |
+
+All three started with `Remy`, ended with a real `⚡ Nebius · … tok/s · … tokens` badge and
+carried the one-time sample hint. A first attempt with the old 8 s cap hit
+`LLM timeout after 8936 ms` on 2 of 3 runs (tokens 0) → chat now uses a 12 s cap (9 s when
+the turn also searches), still inside the 15 s guard; all three runs above are real model
+answers. Live guess flow spot-check: turn 1 (Alfama, no city) → no ask; turn 2 → the
+`Sounds like you might be in Lisbon …` line, guess state `asked`; turn 3 `yes` →
+`current_city: Lisbon` saved, nothing else.
+
+**Unchanged:** explicit-city brief, remembered-city brief, pets opt-in, payments/week plan,
+telemetry (channel `fetch`, `u_` + 24 hex HMAC), immediate ChatAcknowledgement, 15 s guard,
+`Remy` header, real badge, platform location never saved. `remy.service`,
+`/opt/remy/shipmas-starter` and `agent/.env` untouched.
 
 ## fix3b · Sample brief only on first contact or when asked — DONE (local commit only, not pushed)
 

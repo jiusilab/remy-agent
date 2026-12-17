@@ -40,6 +40,8 @@ from intent import (
     INTENT_WEEK_PLAN,
     classify_intent,
     extract_city_intent,
+    is_affirmative,
+    is_decline,
 )
 from llm_client import complete, format_badge
 from tools import fetch_weather, geocode_city, tavily_search
@@ -78,6 +80,22 @@ BRIEF_SYSTEM_PROMPT = (
     "contact a vet or doctor.\n"
     "9. Max 120 words. No preamble, no closing offer, no badge line (added by the code).\n"
     "10. Answer in the user's language."
+)
+
+CHAT_SYSTEM_PROMPT = (
+    "You are Remy, a warm but restrained assistant in ASI:One chat. "
+    "Reply in the user's language. Keep it short - at most about 600 characters. "
+    "The FIRST line must start with 'Remy' (for example 'Remy · ...'). "
+    "Be personal: use the remembered facts and recent turns when relevant, without "
+    "listing them back mechanically. Do not ask the user for their city; the app adds "
+    "a soft city reminder only occasionally, if at all. "
+    "HARD RULES: never give medical, mental-health or veterinary advice or diagnosis; "
+    "if the user mentions symptoms, suggest seeing a doctor or vet; never infer or "
+    "label mental-health conditions; never claim live weather or local conditions "
+    "without a city. Never invent facts, links, prices or times. "
+    "If SEARCH RESULTS are supplied, cite 1-2 of them with markdown links copied "
+    "exactly from the supplied title and url. Do not write a badge line; the code "
+    "adds it."
 )
 
 EXTRACT_SYSTEM_PROMPT = (
@@ -724,6 +742,276 @@ def platform_notice(city: str, source: str) -> str:
     )
 
 
+# --------------------------------------------------------------------------
+# No-city chat path (fix4)
+# --------------------------------------------------------------------------
+CHAT_SAMPLE_HINT = 'Say "what do you do" to see a sample brief.'
+CHAT_CITY_NUDGE = "If you tell me your city, I can unlock live weather and nearby events."
+CITY_NUDGE_INTERVAL = 5  # mention at most once per ~5 turns
+
+CHAT_ACK_REPEAT = "Remy · fair — sorry for repeating myself; I'll keep it fresh."
+CHAT_ACK_UNSURE = "Remy · fair — sorry about that, I'll keep it useful."
+
+_NEWS_ASK_RE = re.compile(
+    r"\b(?:news|headlines?|latest|what(?:'s| is) new|whats new|what(?:'s| is) happening|"
+    r"updates?|anything new)\b|新闻|最新|有什么新|发生了什么",
+    re.IGNORECASE,
+)
+_TOPIC_PATTERNS = (
+    r"\b(?:i(?:'m| am)\s+(?:really\s+)?(?:into|interested in|following|a fan of|fond of)|"
+    r"i\s+(?:really\s+)?(?:like|love|follow|adore|care about))\s+(.+)$",
+    r"\bmy (?:hobby|interest|passion) is\s+(.+)$",
+    r"\b(?:news|updates?|headlines?|latest)\s+(?:on|about|for|with)\s+(.+)$",
+    r"\b(?:tell me about|what(?:'s| is) new (?:with|about|on)|whats new (?:with|about|on)|"
+    r"anything new (?:with|about|on))\s+(.+)$",
+)
+_TOPIC_TAIL = re.compile(r"[\n\r].*$")
+
+
+def _chat_max_tokens() -> int:
+    return 300
+
+
+def _chat_llm_timeout(has_search: bool = False) -> float:
+    # Search (max 5 s) + chat LLM must stay inside the 15 s SLA guard. Chat
+    # replies need a little more room than the brief default on the 1-vCPU box;
+    # CHAT_LLM_TIMEOUT_SECONDS can lower it, but never past the guard ceiling.
+    ceiling = 9.0 if has_search else 12.0
+    override = _float_env("CHAT_LLM_TIMEOUT_SECONDS", 0.0)
+    return min(override, ceiling) if override > 0 else ceiling
+
+
+def _strip_remy_prefix(text: str) -> str:
+    clean = (text or "").lstrip()
+    if clean.lower().startswith("remy"):
+        clean = clean[4:].lstrip(" ·:-—\n\t")
+    return clean
+
+
+def _repair_chat_header(text: str) -> str:
+    """Rule #3 for chat replies: the first line starts with 'Remy'."""
+    body = (text or "").strip()
+    if not body:
+        return "Remy · I'm here."
+    if body.startswith("Remy"):
+        return body
+    if body.lower().startswith("remy"):
+        return "Remy" + body[4:]
+    return "Remy · " + body
+
+
+def _clip_chat_body(text: str, limit: int = 600) -> str:
+    body = (text or "").strip()
+    if len(body) <= limit:
+        return body
+    cutoff = body[:limit]
+    best = -1
+    for sep in ("\n", ". ", "! ", "? ", "。", "！", "？"):
+        idx = cutoff.rfind(sep)
+        if idx > best:
+            best = idx + len(sep)
+    if best >= limit // 2:
+        return cutoff[:best].rstrip()
+    return cutoff[: limit - 1].rstrip() + "…"
+
+
+def _complaint_ack(text: str) -> str:
+    low = (text or "").lower()
+    repeated = any(k in low for k in ("same", "repeat", "again", "一样", "重复"))
+    return CHAT_ACK_REPEAT if repeated else CHAT_ACK_UNSURE
+
+
+def _clean_topic(raw: str) -> str:
+    text = _TOPIC_TAIL.sub(" ", raw or "")
+    text = re.split(r"[,;.!?。！？]", text)[0]
+    text = " ".join(text.split()).strip(" \"'`")
+    return text[:80]
+
+
+def chat_search_query(text: str, interests: list[str] | None = None) -> str:
+    """
+    Decide whether this chat turn needs a live Tavily search, and on what topic.
+    Returns '' when no search is warranted.
+    """
+    t = (text or "").strip()
+    if not t:
+        return ""
+    low = t.lower()
+    tokens = {w for w in re.split(r"\W+", low) if len(w) >= 2}
+    interests = [i for i in (interests or []) if i and i.strip()]
+    for interest in interests:
+        ilow = interest.lower().strip()
+        itokens = {w for w in re.split(r"\W+", ilow) if len(w) >= 2}
+        if ilow and (ilow in low or (itokens and (itokens & tokens))):
+            base = interest.strip()
+            return base if "news" in ilow else f"{base} news"
+    for pat in _TOPIC_PATTERNS:
+        m = re.search(pat, t, re.IGNORECASE)
+        if m:
+            topic = _clean_topic(m.group(1))
+            if topic and topic.lower() not in {
+                "it", "that", "this", "more", "you", "me", "us", "yourself", "remy"
+            }:
+                return f"{topic} news"
+    if _NEWS_ASK_RE.search(t):
+        if interests:
+            base = interests[0].strip()
+            return base if "news" in base.lower() else f"{base} news"
+        topic = _clean_topic(t)
+        return f"{topic} news" if topic else "latest news"
+    return ""
+
+
+def _ensure_chat_links(body: str, items: list[dict[str, Any]]) -> str:
+    """If search gave results but the model dropped them, cite 1-2 in code."""
+    if not items:
+        return body
+    urls = [i.get("url") for i in items if i.get("url")]
+    if any(u in body for u in urls):
+        return body
+    lines = []
+    for item in items[:2]:
+        url = item.get("url") or ""
+        if not url:
+            continue
+        title = _short(item.get("title") or _host(url), 60)
+        lines.append(f"- [{title}]({url})")
+    if not lines:
+        return body
+    return body.rstrip() + "\n" + "\n".join(lines)
+
+
+def build_chat_prompt(
+    user_text: str,
+    *,
+    memory_facts: list[str] | None = None,
+    recent_turns: list[str] | None = None,
+    search_items: list[dict[str, Any]] | None = None,
+    today: date | None = None,
+) -> str:
+    today = today or date.today()
+    parts = [f"Today: {today.strftime('%a %d %b %Y')}"]
+    if memory_facts:
+        parts.append("REMEMBERED FACTS (use only when relevant):")
+        parts.extend(f"- {f}" for f in memory_facts[:8])
+    if recent_turns:
+        parts.append("RECENT TURNS (oldest first):")
+        for turn in recent_turns[-4:]:
+            parts.append(f"- {_short(turn, 200)}")
+    if search_items:
+        parts.append(
+            "SEARCH RESULTS (live Tavily search just now; cite 1-2 with the exact url):"
+        )
+        for item in search_items[:3]:
+            parts.append(f"- {item.get('title') or ''} | {item.get('url') or ''}")
+    parts.append("")
+    parts.append("USER MESSAGE:")
+    parts.append((user_text or "")[:1200])
+    return "\n".join(parts).strip()
+
+
+async def handle_chat(
+    user_text: str,
+    *,
+    memory_facts: list[str] | None = None,
+    memory_lines: list[str] | None = None,
+    recent_turns: list[str] | None = None,
+    interests: list[str] | None = None,
+    first_contact: bool = False,
+    turn_count: int = 0,
+    complaint: bool = False,
+    has_guess_ask: bool = False,
+    today: date | None = None,
+) -> dict[str, Any]:
+    """
+    Natural no-city chat reply: real Tavily search when the turn mentions a topic
+    or asks about news, then one Nebius call. Never hangs: an LLM timeout gives a
+    short template reply that still starts with 'Remy' and carries a fallback badge.
+    """
+    started = time.perf_counter()
+    query = chat_search_query(user_text, interests)
+    search_items: list[dict[str, Any]] = []
+    if query:
+        search = await tavily_search(
+            query, max_results=3, topic="news", days=7, time_range="week"
+        )
+        if search.get("ok"):
+            search_items = list(search.get("items") or [])[:3]
+
+    prompt = build_chat_prompt(
+        user_text,
+        memory_facts=memory_facts,
+        recent_turns=recent_turns,
+        search_items=search_items,
+        today=today,
+    )
+    llm = await complete(
+        [{"role": "user", "content": prompt}],
+        system_prompt=CHAT_SYSTEM_PROMPT,
+        max_tokens=_chat_max_tokens(),
+        temperature=0.5,
+        timeout_seconds=_chat_llm_timeout(bool(query)),
+    )
+
+    if llm.get("ok"):
+        body = _clip_chat_body(_repair_chat_header(llm.get("text", "")))
+        body = _ensure_chat_links(body, search_items)
+        if complaint:
+            body = f"{_complaint_ack(user_text)}\n{_strip_remy_prefix(body)}"
+        degraded = False
+    else:
+        core = (
+            "Remy · my live model didn't answer in time, so I'll keep this short — "
+            "I'm still here and learning from what you tell me."
+        )
+        if complaint:
+            body = f"{_complaint_ack(user_text)}\n{_strip_remy_prefix(core)}"
+        else:
+            body = core
+        body = _ensure_chat_links(body, search_items)
+        degraded = True
+
+    extras: list[str] = []
+    if not first_contact and not complaint and not has_guess_ask and turn_count > 0 \
+            and turn_count % CITY_NUDGE_INTERVAL == 0:
+        extras.append(CHAT_CITY_NUDGE)
+    if first_contact:
+        extras.append(CHAT_SAMPLE_HINT)
+    if extras:
+        body = body.rstrip() + "\n" + "\n".join(extras)
+
+    reply = body.rstrip() + format_badge(llm)
+    elapsed_ms = int((time.perf_counter() - started) * 1000)
+    LOGGER.info(
+        "chat search=%s results=%d llm=%s total=%d ms",
+        bool(query), len(search_items), llm.get("ok"), elapsed_ms,
+    )
+    return {
+        "reply": reply,
+        "llm": dict(llm),
+        "elapsed_ms": elapsed_ms,
+        "degraded": degraded,
+        "search_query": query,
+        "search_items": search_items,
+        "city": "",
+        "city_source": "",
+    }
+
+
+def _insert_before_badge(reply: str, line: str) -> str:
+    """Add a soft line while keeping the real badge as the last line."""
+    if not line:
+        return reply
+    text = (reply or "").rstrip()
+    if not text:
+        return line
+    lines = text.split("\n")
+    last = lines[-1].strip()
+    if last.startswith("`") and "Nebius" in last:
+        return "\n".join(lines[:-1]) + f"\n{line}\n" + lines[-1]
+    return text + f"\n{line}"
+
+
 async def handle_brief(
     user_text: str,
     *,
@@ -1041,8 +1329,12 @@ async def run_pipeline(
     `user_text` is the RAW inbound turn exactly as ASI:One delivered it (with the
     agent mention and any platform metadata). inbound.parse_inbound splits it:
 
-    - the user's own words drive intent, city, pet detection and ALL memory writes
+    - the user's own words drive intent, city, pets and ALL memory writes
     - a platform-supplied location is used for this brief only and never saved
+
+    fix4: a message with no city (and no platform city) goes to the natural chat
+    path instead of repeatedly asking for a city. Inferred cities are stored as a
+    pending guess and confirmed once before being saved or used for weather.
 
     Returns {reply, intent, llm, elapsed_ms, ...}. The reply always starts with
     'Remy' and always carries a badge, even on the error path.
@@ -1058,8 +1350,10 @@ async def run_pipeline(
 
     inbound: Inbound = parse_inbound(raw_text)
     log_inbound(raw_text, inbound)
-    # Everything downstream (intent, city, pets, memory) sees the user's words.
-    text = inbound.user_text or raw_text
+    # Only the user's own words go downstream. If a turn was ONLY platform
+    # metadata, this is empty (never fall back to the raw blob - it contains the
+    # platform location and must never reach memory/inference).
+    text = inbound.user_text
 
     intent = classify_intent(text)
     LOGGER.info(
@@ -1072,11 +1366,15 @@ async def run_pipeline(
     uid = store.uid_for(sender) if store is not None else ""
 
     def _record_turn(reply: str) -> None:
-        """Count this turn (fix3b): first contact decides who sees the sample brief."""
+        """Record a short turn summary (context for chat + first-contact check)."""
         if not store:
             return
         try:
-            store.add_turn(uid, f"intent={intent} reply_chars={len(reply or '')}")
+            summary = (
+                f"intent={intent} user={_short(text, 160) or '-'} "
+                f"reply={_short(reply, 120)}"
+            )
+            store.add_turn(uid, summary)
         except Exception as exc:  # noqa: BLE001 - recording must never break a reply
             LOGGER.warning("turn record failed: %s", type(exc).__name__)
 
@@ -1126,6 +1424,76 @@ async def run_pipeline(
             )
         return _done(reply)
 
+    # --- memory recall (needed by both brief and chat) -----------------
+    memory_facts: list[str] = []
+    memory_lines: list[str] = []
+    recent_turns: list[str] = []
+    interests: list[str] = []
+    pet_line = ""
+    pet_known = False
+    city_hint = ""
+    first_contact = True
+    turn_count = 0
+    if store:
+        try:
+            recalled = store.recall_for_prompt(uid, today=today)
+            turn_count = store.chat_turn_count(uid)
+            first_contact = not store.has_any_turn(uid)
+            memory_facts = [f"{f['kind']}: {f['value']}" for f in recalled]
+            memory_lines = [describe_fact(f) for f in recalled]
+            all_facts = store.all_facts(uid)
+            interests = [f["value"] for f in all_facts if f["kind"] == "interest"]
+            home = next((f for f in recalled if f["kind"] == "home_city"), None)
+            city_hint = home["value"] if home else ""
+            if not city_hint:
+                # "I'm in Singapore" last time (no "I live in"): still the user's
+                # own earlier words, so it ranks above the platform location.
+                current = next(
+                    (f for f in all_facts if f["kind"] == "current_city"), None
+                )
+                city_hint = current["value"] if current else ""
+            pets = [p for p in store.get_pets(uid) if p.get("state") == "active"]
+            pet_known = bool(pets)
+            pet_line = _pet_brief_line(store, pets, today)
+            recent_turns = store.recent_turns(uid)
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.warning("memory recall error: %s", type(exc).__name__)
+
+    # --- pending inferred-location answer (confirm once) ----------------
+    pending_guess: dict[str, Any] | None = None
+    if store:
+        try:
+            active_guess = store.get_location_guess(uid)
+            if active_guess:
+                if active_guess["state"] == "asked":
+                    explicit_city, _ = extract_city_intent(text)
+                    if is_affirmative(text) and not explicit_city:
+                        city = active_guess["city"]
+                        kind = "home_city" if active_guess.get("is_home") else "current_city"
+                        store.upsert_fact(
+                            uid, kind=kind, subject=kind, value=city, source_len=len(text)
+                        )
+                        store.resolve_location_guess(uid, active_guess["id"], "accepted")
+                        reply = (
+                            f"Remy · saved — I'll use {city} for weather. Want today's "
+                            "brief? Say \"what's today like?\" and I'll fetch weather, "
+                            "nearby events and news."
+                        )
+                        return _done(reply)
+                    if is_decline(text):
+                        store.resolve_location_guess(uid, active_guess["id"], "declined")
+                        reply = (
+                            f"Remy · no problem — I won't use or ask about "
+                            f"{active_guess['city']} again."
+                        )
+                        return _done(reply)
+                    # Ignored after being asked once: drop it silently, no re-ask.
+                    store.resolve_location_guess(uid, active_guess["id"], "dropped")
+                elif active_guess["state"] == "pending":
+                    pending_guess = active_guess
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.warning("location guess state error: %s", type(exc).__name__)
+
     # --- pet opt-in bookkeeping ---------------------------------------
     pet_names = find_pet_names(text)
     ask_pet = ""
@@ -1142,58 +1510,65 @@ async def run_pipeline(
             background.append((store, uid, text, reply))
         return _done(reply)
 
-    # --- brief --------------------------------------------------------
-    memory_facts: list[str] = []
-    memory_lines: list[str] = []
-    pet_line = ""
-    pet_known = False
-    city_hint = ""
-    # First contact (fix3b) = this uid has no recorded turn yet. Only then does a
-    # no-city message show the full sample brief; later turns get a short city ask.
-    # Memory off -> nothing is recorded, so treat it as first contact (as before).
-    first_contact = True
-    turn_count = 0
-    if store:
-        try:
-            recalled = store.recall_for_prompt(uid, today=today)
-            turn_count = store.turn_count(uid)
-            first_contact = not store.has_any_turn(uid)
-            memory_facts = [f"{f['kind']}: {f['value']}" for f in recalled]
-            memory_lines = [describe_fact(f) for f in recalled]
-            home = next((f for f in recalled if f["kind"] == "home_city"), None)
-            city_hint = home["value"] if home else ""
-            if not city_hint:
-                # "I'm in Singapore" last time (no "I live in"): still the user's
-                # own earlier words, so it ranks above the platform location.
-                current = next(
-                    (f for f in store.all_facts(uid) if f["kind"] == "current_city"), None
+    city_query, city_source = resolve_city(
+        text, memory_city=city_hint, platform_city=inbound.platform_city
+    )
+    guess_ask_line = ""
+    if pending_guess and store:
+        if city_query:
+            # The user gave (or already has) a city - no need to ask about a guess.
+            store.resolve_location_guess(uid, pending_guess["id"], "dropped")
+        else:
+            if store.mark_location_guess_asked(
+                uid, pending_guess["id"], turn=turn_count
+            ):
+                guess_ask_line = (
+                    f"Sounds like you might be in {pending_guess['city']} — want me "
+                    "to use that for weather? (yes/no)"
                 )
-                city_hint = current["value"] if current else ""
-            pets = [p for p in store.get_pets(uid) if p.get("state") == "active"]
-            pet_known = bool(pets)
-            pet_line = _pet_brief_line(store, pets, today)
-        except Exception as exc:  # noqa: BLE001
-            LOGGER.warning("memory recall error: %s", type(exc).__name__)
 
     try:
-        result = await handle_brief(
-            text,
-            city_hint=city_hint,
-            memory_facts=memory_facts,
-            memory_lines=memory_lines,
-            pet_line=pet_line,
-            pet_known=pet_known,
-            pet_names=pet_names,
-            today=today,
-            platform_city=inbound.platform_city,
-            first_contact=first_contact,
-            turn_count=turn_count,
-            user_text_raw=text,
-        )
+        if not city_query:
+            result = await handle_chat(
+                text,
+                memory_facts=memory_facts,
+                memory_lines=memory_lines,
+                recent_turns=recent_turns,
+                interests=interests,
+                first_contact=first_contact,
+                turn_count=turn_count,
+                complaint=looks_like_complaint(text),
+                has_guess_ask=bool(guess_ask_line),
+                today=today,
+            )
+            intent = "chat"
+            if guess_ask_line:
+                result["reply"] = _insert_before_badge(
+                    result.get("reply", ""), guess_ask_line
+                )
+        else:
+            result = await handle_brief(
+                text,
+                city_hint=city_hint,
+                memory_facts=memory_facts,
+                memory_lines=memory_lines,
+                pet_line=pet_line,
+                pet_known=pet_known,
+                pet_names=pet_names,
+                today=today,
+                platform_city=inbound.platform_city,
+                first_contact=first_contact,
+                turn_count=turn_count,
+                user_text_raw=text,
+            )
+            if guess_ask_line:
+                result["reply"] = _insert_before_badge(
+                    result.get("reply", ""), guess_ask_line
+                )
     except Exception as exc:  # noqa: BLE001 - last line of defence
         LOGGER.error("pipeline error: %s", type(exc).__name__)
         return _done(
-            "Remy · something broke on my side before I could build the brief.\n"
+            "Remy · something broke on my side before I could put a reply together.\n"
             "Send it again in a moment; if it keeps failing, try naming your city "
             "in the message (e.g. \"I'm in Singapore, what's today like?\")."
             + format_badge({"ok": False, "model": "error"})
