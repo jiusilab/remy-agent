@@ -108,8 +108,10 @@ template fallback rather than silence.
 | `forget` | "forget 2", "forget everything" | delete by number or all |
 | `help` | "help", "what can you do", "what do you do", "who are you", "你是做什么的" | static **sample brief** (what Remy produces), memory and how to start |
 
-Every reply's first line starts with `Remy`. A brand-new user who asks for a brief without
-naming a city gets the same sample brief instead of an empty question.
+Every reply's first line starts with `Remy`. The full sample brief is shown only on your
+first-ever message (or whenever you ask with `help` / "what do you do"); after that, a
+message without a city gets a short ask for the city, with a plain acknowledgement first
+if you're pointing out that the replies repeat.
 
 ## Memory and privacy
 

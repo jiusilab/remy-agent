@@ -489,19 +489,86 @@ def help_text() -> str:
     return text
 
 
-def _city_prompt(is_new_user: bool = False) -> str:
+# Short city ask (fix3b): used on every no-city turn AFTER first contact, instead of
+# repeating the full sample brief. Three phrasings, picked deterministically by turn
+# count, so a user who keeps typing without a city does not see the same text twice.
+SHORT_CITY_ASKS = (
+    "Remy · I can't build a brief yet — I don't know which city you're in. Tell me "
+    "something like \"I'm in Singapore\" (add your pet's name if you like) and I'll pull "
+    "live weather, what's on nearby and news. Say \"what do you do\" to see a sample.",
+    "Remy · happy to help — which city are you in? Say something like \"I'm in Lisbon\" "
+    "and I'll fetch today's weather, what's on nearby and news. Add your pet's name if "
+    "you like; \"what do you do\" shows a sample first.",
+    "Remy · one thing I still need: your city. Try \"I'm in Tokyo\" (plus your pet's name "
+    "if you like) and I'll pull live weather, nearby events and news right away. "
+    "\"what do you do\" shows a sample.",
+)
+
+# Complaint / meta wording about the replies themselves (fix3b): lead with a plain
+# acknowledgement before asking for the city, so "why do you keep sending the same
+# thing" does not just get another canned ask. Code-only, no LLM call.
+_COMPLAINT_PATTERNS = (
+    r"\bsame\b",
+    r"\brepeat(?:ing|ed|s)?\b",
+    r"\bagain\b",
+    r"\bwhy\b",
+    r"\bbroken\b",
+    r"\bbot\b",
+    r"\brobot\b",
+    r"\bnot (?:helpful|useful)\b",
+    r"\bstupid\b",
+    r"\bdumb\b",
+    r"\bcopy[- ]?past",
+    r"\bcan'?t (?:you|u)\b",
+    r"\buseless\b",
+    r"一样",
+    r"重复",
+    r"为什么",
+    r"为啥",
+    r"傻",
+    r"笨",
+    r"没用",
+    r"听不懂",
+    r"看不懂",
+)
+_COMPLAINT_RE = re.compile("|".join(_COMPLAINT_PATTERNS), re.IGNORECASE)
+
+ACK_REPEAT = (
+    "Remy · fair — I've been repeating myself because I don't know your city yet."
+)
+ACK_UNSURE = "Remy · fair — I'm missing one thing to be useful: which city you're in."
+
+
+def looks_like_complaint(text: str) -> bool:
+    """True when the message complains about (or asks about) the replies themselves."""
+    return bool(_COMPLAINT_RE.search(text or ""))
+
+
+def _short_city_ask(*, turn_count: int = 0, user_text: str = "") -> str:
+    """Short, varied city ask (never the sample brief). < ~300 chars, starts with Remy."""
+    if looks_like_complaint(user_text):
+        word = (user_text or "").lower()
+        repeated = any(k in word for k in ("same", "repeat", "again", "一样", "重复"))
+        ack = ACK_REPEAT if repeated else ACK_UNSURE
+        # One-sentence acknowledgement first, then the plain city ask.
+        return f"{ack} Tell me a city like \"I'm in Singapore\" and I'll build it now."
+    return SHORT_CITY_ASKS[turn_count % len(SHORT_CITY_ASKS)]
+
+
+def _city_prompt(
+    *, first_contact: bool = False, turn_count: int = 0, user_text: str = ""
+) -> str:
     """
-    Warm, one-line ask. Only used when NO source has a city (live bug fix).
-    A brand-new user (no stored facts at all) gets the sample brief instead, so
-    the first thing they see is what Remy actually produces.
+    Warm ask. Only used when NO source has a city.
+
+    The full sample brief is shown ONLY on first contact (or on an explicit
+    help/intro ask, which is handled by the help intent) — TASK fix3b: a user
+    with zero stored facts used to get the identical 907-char sample on every
+    no-city message. Every later turn gets a short, varied city ask.
     """
-    if is_new_user:
+    if first_contact:
         return sample_brief()
-    return (
-        "Remy · happy to help — which city are you in? "
-        "Say something like \"I'm in Singapore\" and I'll pull today's weather, "
-        "what's on nearby and a bit of news.\n" + SAMPLE_BRIEF_TRY
-    )
+    return _short_city_ask(turn_count=turn_count, user_text=user_text)
 
 
 def _memory_off_note() -> str:
@@ -668,15 +735,18 @@ async def handle_brief(
     pet_names: list[str] | None = None,
     today: date | None = None,
     platform_city: str = "",
-    is_new_user: bool = False,
+    first_contact: bool = False,
+    turn_count: int = 0,
+    user_text_raw: str | None = None,
 ) -> dict[str, Any]:
     """
     Full brief. Returns {reply, llm, elapsed_ms, city, city_source, degraded}.
 
     `city_hint` is the remembered city (user's own earlier words); `platform_city`
     is what ASI:One supplied. The user's current message wins over both.
-    `is_new_user` (no stored facts, or memory off) turns the no-city ask into the
-    static sample brief.
+    `first_contact` (this uid has no earlier turn) turns the no-city ask into the
+    static sample brief. Every later no-city message gets a short, varied city ask;
+    complaint/meta wording gets a plain acknowledgement first (fix3b).
     """
     started = time.perf_counter()
     today = today or date.today()
@@ -688,7 +758,11 @@ async def handle_brief(
 
     if not city_query:
         return {
-            "reply": _city_prompt(is_new_user=is_new_user),
+            "reply": _city_prompt(
+                first_contact=first_contact,
+                turn_count=turn_count,
+                user_text=user_text_raw if user_text_raw is not None else user_text,
+            ),
             "llm": None,
             "elapsed_ms": int((time.perf_counter() - started) * 1000),
             "city": "",
@@ -994,7 +1068,20 @@ async def run_pipeline(
         memory is not None,
     )
 
+    store = memory
+    uid = store.uid_for(sender) if store is not None else ""
+
+    def _record_turn(reply: str) -> None:
+        """Count this turn (fix3b): first contact decides who sees the sample brief."""
+        if not store:
+            return
+        try:
+            store.add_turn(uid, f"intent={intent} reply_chars={len(reply or '')}")
+        except Exception as exc:  # noqa: BLE001 - recording must never break a reply
+            LOGGER.warning("turn record failed: %s", type(exc).__name__)
+
     def _done(reply: str, llm: Any = None, **extra: Any) -> dict[str, Any]:
+        _record_turn(reply)
         out = {
             "reply": reply,
             "intent": intent,
@@ -1003,9 +1090,6 @@ async def run_pipeline(
         }
         out.update(extra)
         return out
-
-    store = memory
-    uid = store.uid_for(sender) if store is not None else ""
 
     # --- non-brief intents (no external calls) -------------------------
     if intent == INTENT_HELP:
@@ -1064,13 +1148,16 @@ async def run_pipeline(
     pet_line = ""
     pet_known = False
     city_hint = ""
-    # New user = nothing stored at all (or memory off): the no-city path shows
-    # the sample brief instead of a bare question.
-    is_new_user = True
+    # First contact (fix3b) = this uid has no recorded turn yet. Only then does a
+    # no-city message show the full sample brief; later turns get a short city ask.
+    # Memory off -> nothing is recorded, so treat it as first contact (as before).
+    first_contact = True
+    turn_count = 0
     if store:
         try:
             recalled = store.recall_for_prompt(uid, today=today)
-            is_new_user = not store.all_facts(uid)
+            turn_count = store.turn_count(uid)
+            first_contact = not store.has_any_turn(uid)
             memory_facts = [f"{f['kind']}: {f['value']}" for f in recalled]
             memory_lines = [describe_fact(f) for f in recalled]
             home = next((f for f in recalled if f["kind"] == "home_city"), None)
@@ -1099,7 +1186,9 @@ async def run_pipeline(
             pet_names=pet_names,
             today=today,
             platform_city=inbound.platform_city,
-            is_new_user=is_new_user,
+            first_contact=first_contact,
+            turn_count=turn_count,
+            user_text_raw=text,
         )
     except Exception as exc:  # noqa: BLE001 - last line of defence
         LOGGER.error("pipeline error: %s", type(exc).__name__)
@@ -1126,6 +1215,7 @@ async def run_pipeline(
     result["intent"] = intent
     result["memory_lines"] = memory_lines
     result["elapsed_ms"] = int((time.perf_counter() - started) * 1000)
+    _record_turn(reply)
     return result
 
 

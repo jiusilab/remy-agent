@@ -433,6 +433,18 @@ class MemoryStore:
                 (uid, uid, MAX_TURNS_KEPT),
             )
 
+    def turn_count(self, uid: str) -> int:
+        """Total turns recorded for this uid (retained window); 0 = never seen."""
+        with self._connect() as conn:
+            row = conn.execute("SELECT COUNT(*) FROM turns WHERE uid=?", (uid,)).fetchone()
+        return int(row[0]) if row else 0
+
+    def has_any_turn(self, uid: str) -> bool:
+        """True once the user has completed at least one turn (first contact is over)."""
+        with self._connect() as conn:
+            row = conn.execute("SELECT 1 FROM turns WHERE uid=? LIMIT 1", (uid,)).fetchone()
+        return row is not None
+
     def recent_turns(self, uid: str) -> list[str]:
         cutoff = (datetime.now(timezone.utc) - timedelta(days=TURN_RETENTION_DAYS)).isoformat()
         with self._connect() as conn:

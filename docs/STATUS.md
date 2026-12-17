@@ -1,7 +1,54 @@
 # STATUS
 
-**Last updated:** 2026-12-17 · pi (auto-coder) — fix3: sample brief on intro
-(from peer review @duc-34 on Merry Shipmas)
+**Last updated:** 2026-12-17 · pi (auto-coder) — fix3b: sample brief only on first
+contact or when asked (follow-up to @duc-34 fix)
+
+## fix3b · Sample brief only on first contact or when asked — DONE (local commit only, not pushed)
+
+**Bug in fix3 (`f62f09d`).** The check for "new user" was `not store.all_facts(uid)`.
+A user who never told Remy anything durable but kept chatting therefore had zero facts
+forever, and got the **identical 907-char sample brief on every no-city message**. Live
+journal: three different messages 13:01–13:05 all got the same sample. It read as robotic.
+
+**Fix.**
+
+1. **First contact is now the `turns` table, not the facts table.**
+   - `agent/memory.py`: new `has_any_turn(uid)` and `turn_count(uid)`.
+   - `agent/pipeline.py`: `run_pipeline` reads `turn_count` / `first_contact` before the
+     brief and records the turn once the reply is final (every intent, best-effort — a
+     recording failure only costs a sample, never the reply; the background extractor no
+     longer needs to be enabled for this to work).
+   - The full sample brief is returned **only** when (a) it is the uid's first-ever turn,
+     or (b) the message is an explicit help/intro ask (`help`, `what do you do`, `你是谁`, …),
+     which is unchanged and works on any turn.
+   - "Zero facts" alone no longer triggers it. Memory off is stateless, so it behaves as
+     before: the sample without facts (documented, unchanged).
+2. **Later no-city messages get a short city ask** (`SHORT_CITY_ASKS`, 3 phrasings picked
+   deterministically by `turn_count % 3`): 191–238 chars, starts with `Remy`, acknowledges
+   the message and asks for the city, points at `"what do you do"` for the sample.
+   `_city_prompt(first_contact=…, turn_count=…, user_text=…)` replaces the old
+   `is_new_user` flag (which conflated "no facts" with "new").
+3. **Complaint / meta wording gets a plain acknowledgement first** (`looks_like_complaint`,
+   code only, no LLM): `same`, `repeat`, `again`, `why`, `broken`, `bot`, `stupid`,
+   `copy-past`, `一样`, `重复`, `为什么`, `为啥`, `傻`, `笨`, `没用`, …
+   - repeats → `Remy · fair — I've been repeating myself because I don't know your city yet.`
+   - other meta questions → `Remy · fair — I'm missing one thing to be useful: which city you're in.`
+   Then one short line: `Tell me a city like "I'm in Singapore" and I'll build it now.`
+   Never the sample, never the LLM. All such replies stay under 300 chars.
+
+**Unchanged:** help/intro patterns, sample text, city priority and saving, pets opt-in,
+payments, telemetry, ack/SLA, extractor, brief body.
+
+**Tests.** `/opt/remy/.venv/bin/python test_smoke.py` → **97 tests, all pass** (87 → 97).
+New `FirstContactTests`: first turn no city → sample (and the turn is recorded); second
+and later turns no city → short reply, never the sample, still zero facts; repeated
+no-city messages vary and never repeat; help ask on a later turn → sample; complaint
+wording → acknowledgement, short, no sample; ordinary messages never match the complaint
+detector; `turn_count`/`has_any_turn` track turns per uid. Three existing tests that
+relied on "facts stored = returning user" now seed a prior turn, which is the real case.
+Live-shape check (memory on, zero facts): `Hi remy` → 907-char sample once, then
+`what's the weather like?` → 211 chars, `anything on this weekend?` → 191 chars (different),
+`why do you keep sending the same thing` → 138-char acknowledgement, `what do you do` → sample.
 
 ## fix3 · Show a sample brief on intro — DONE (local commit only, not pushed)
 
@@ -28,7 +75,7 @@ right away.
 3. New user, no city anywhere: when the brief path would answer `_city_prompt()` and the
    user has **zero** stored facts (or memory is off), the same `sample_brief()` is
    returned instead. Returning users without a city still get the short ask (now with the
-   `Try:` line).
+   `Try:` line). **Superseded by fix3b below** — zero facts alone was too broad a trigger.
 
 **Unchanged:** city priority, pets opt-in, payments, telemetry, ack/SLA timeouts, extractor.
 

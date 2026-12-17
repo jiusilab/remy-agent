@@ -338,11 +338,16 @@ class SampleBriefTests(RemyTestBase):
         self.assertLess(elapsed_ms, 50.0, f"help took {elapsed_ms:.1f} ms")
 
     def test_sample_brief_is_shared_by_help_and_new_users(self) -> None:
-        help_reply = asyncio.run(self._ask("help"))
+        # fix3b: "new user" = first-ever turn (no turns recorded for them yet).
         new_user = asyncio.run(self._ask("what should I watch out for today?"))
-        # Help is the same sample brief (it may add the optional Remy Plus line).
-        self.assertTrue(help_reply.startswith(new_user))
         self.assertEqual(pipeline.sample_brief(), new_user)
+        # Help uses the same sample brief on any turn; it may add the Remy Plus line.
+        later_uid = self.store.uid_for("agent1qsecondsmoketestuser")
+        self.store.add_turn(later_uid, "intent=brief reply_chars=120")
+        help_reply = asyncio.run(
+            self._ask("what do you do?", sender="agent1qsecondsmoketestuser")
+        )
+        self.assertTrue(help_reply.startswith(pipeline.sample_brief()))
 
     def test_memory_off_brief_without_city_gets_the_sample(self) -> None:
         reply = asyncio.run(
@@ -358,10 +363,125 @@ class SampleBriefTests(RemyTestBase):
     def test_returning_user_without_city_still_gets_the_short_ask(self) -> None:
         uid = self.store.uid_for(SENDER)
         self.store.upsert_fact(uid, kind="interest", subject="ai", value="AI news")
+        self.store.add_turn(uid, "intent=brief reply_chars=420")  # spoke before
         reply = asyncio.run(self._ask("what should I watch out for today?"))
-        self.assertIn("which city are you in?", reply)
+        self.assertIn("Remy", reply.splitlines()[0])
+        self.assertIn("city", reply.lower())
         self.assertNotIn("here's what a brief looks like", reply)
         self.assertLess(len(reply), 400)
+
+
+class FirstContactTests(RemyTestBase):
+    """
+    TASK fix3b (follow-up to @duc-34): the full sample brief is shown ONLY on the
+    user's first-ever turn or when they explicitly ask. Live journal showed three
+    different messages in four minutes all getting the same 907-char sample because
+    the user had zero stored facts.
+    """
+
+    def test_first_turn_without_city_gets_the_sample(self) -> None:
+        uid = self.store.uid_for(SENDER)
+        self.assertFalse(self.store.has_any_turn(uid), "fresh uid must be first contact")
+        reply = asyncio.run(self._ask("what should I watch out for today?"))
+        self.assertTrue(reply.startswith("Remy"))
+        self.assertEqual(reply, pipeline.sample_brief())
+        self.assertIn("here's what a brief looks like", reply)
+        self.assertTrue(self.store.has_any_turn(uid), "the turn must be recorded")
+
+    def test_second_turn_without_city_gets_a_short_ask_not_the_sample(self) -> None:
+        first = asyncio.run(self._ask("what should I watch out for today?"))
+        self.assertIn("here's what a brief looks like", first)
+        second = asyncio.run(self._ask("how about tomorrow then?"))
+        self.assertTrue(second.startswith("Remy"))
+        self.assertNotIn("here's what a brief looks like", second)
+        self.assertNotIn("(sample)", second.lower())
+        self.assertNotIn("Sample user", second)
+        self.assertNotEqual(second, first)
+        self.assertLess(len(second), 300)
+        # Still zero facts: stored facts alone must never trigger the sample.
+        self.assertEqual(self.store.all_facts(self.store.uid_for(SENDER)), [])
+
+    def test_repeated_no_city_messages_vary_and_never_repeat_the_sample(self) -> None:
+        asyncio.run(self._ask("what should I watch out for today?"))  # first contact
+        replies = [
+            asyncio.run(self._ask("and what about the week?"))
+            for _ in range(4)
+        ]
+        for reply in replies:
+            self.assertTrue(reply.startswith("Remy"), reply)
+            self.assertNotIn("here's what a brief looks like", reply)
+            self.assertLess(len(reply), 300, reply)
+        self.assertGreaterEqual(len(set(replies)), 2, "phrasings must vary")
+        for i in range(1, len(replies)):
+            self.assertNotEqual(replies[i], replies[i - 1])
+
+    def test_help_ask_on_a_later_turn_still_returns_the_sample(self) -> None:
+        asyncio.run(self._ask("what should I watch out for today?"))  # first contact
+        short = asyncio.run(self._ask("i still don't know what you do"))
+        self.assertNotIn("here's what a brief looks like", short)
+        for ask in ("what do you do?", "help", "你是谁"):
+            reply = asyncio.run(self._ask(ask))
+            self.assertTrue(reply.startswith("Remy"), ask)
+            self.assertIn("here's what a brief looks like", reply, ask)
+            self.assertTrue(reply.startswith(pipeline.sample_brief()), ask)
+
+    def test_complaint_wording_gets_a_plain_acknowledgement(self) -> None:
+        asyncio.run(self._ask("what should I watch out for today?"))
+        for text in (
+            "why do you keep sending the same thing",
+            "this is the same reply again",
+            "you're repeating yourself",
+            "为什么总是一样的",
+            "你好傻",
+        ):
+            reply = asyncio.run(self._ask(text))
+            self.assertTrue(reply.startswith("Remy"), text)
+            first = reply.splitlines()[0].lower()
+            self.assertRegex(first, r"fair|sorry|understand", text)
+            self.assertNotIn("here's what a brief looks like", reply, text)
+            self.assertIn("city", reply.lower(), text)
+            self.assertLess(len(reply), 300, text)
+
+    def test_complaint_about_repeats_names_the_reason(self) -> None:
+        asyncio.run(self._ask("what should I watch out for today?"))
+        reply = asyncio.run(self._ask("why did I get the same thing again?"))
+        self.assertTrue(reply.startswith("Remy"))
+        self.assertIn("repeating myself", reply)
+        self.assertIn("city", reply.lower())
+
+    def test_complaint_detector_ignores_ordinary_messages(self) -> None:
+        for text in (
+            "I'm in Singapore, what's up today?",
+            "remember that I'm allergic to pollen",
+            "what's on this weekend?",
+            "为啥",
+        ):
+            expected = pipeline.looks_like_complaint(text)
+            self.assertEqual(expected, text == "为啥", text)
+
+    def test_all_city_replies_start_with_remy_and_stay_short(self) -> None:
+        asyncio.run(self._ask("what should I watch out for today?"))
+        for text in ("then?", "why?", "again", "what should I do"):
+            reply = asyncio.run(self._ask(text))
+            self.assertTrue(reply.startswith("Remy"), reply)
+            self.assertLess(len(reply), 300, reply)
+
+    def test_brief_with_a_city_on_a_later_turn_is_unaffected(self) -> None:
+        asyncio.run(self._ask("hi"))
+        reply = asyncio.run(self._ask("I'm in Singapore, what's up today?"))
+        self.assertIn("Daily brief for Singapore", reply)
+        self.assertNotIn("here's what a brief looks like", reply)
+
+    def test_turn_count_and_has_any_turn_track_turns(self) -> None:
+        uid = self.store.uid_for(SENDER)
+        self.assertEqual(self.store.turn_count(uid), 0)
+        self.assertFalse(self.store.has_any_turn(uid))
+        self.store.add_turn(uid, "intent=brief reply_chars=10")
+        self.store.add_turn(uid, "intent=brief reply_chars=12")
+        self.assertEqual(self.store.turn_count(uid), 2)
+        self.assertTrue(self.store.has_any_turn(uid))
+        # Other users are untouched.
+        self.assertFalse(self.store.has_any_turn(self.store.uid_for("someone-else")))
 
 
 class FallbackTests(RemyTestBase):
@@ -975,11 +1095,14 @@ class CityPriorityTests(RemyTestBase):
     def test_returning_user_without_city_gets_the_short_ask(self) -> None:
         uid = self.store.uid_for(SENDER)
         self.store.upsert_fact(uid, kind="interest", subject="ai", value="AI news")
+        # fix3b: "returning" means they have spoken before (turns table), not
+        # merely that some facts are stored.
+        self.store.add_turn(uid, "intent=brief reply_chars=420")
         reply = ask_sync(self, "@remy-brief what should I watch out for today?")
         self.assertTrue(reply.startswith("Remy"))
-        self.assertIn("which city are you in?", reply)
+        self.assertIn("city", reply.lower())
         self.assertNotIn("here's what a brief looks like", reply)
-        self.assertLess(len(reply), 400)
+        self.assertLess(len(reply), 300)
 
     def test_extractor_never_sees_platform_text(self) -> None:
         seen: list[str] = []
