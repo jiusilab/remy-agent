@@ -18,22 +18,39 @@ You get back something like:
 
 ```
 Remy · Daily brief for Singapore, Sun 13 Dec
-🌤 Weather: Best window outdoors is early morning (6–10am) — dry, low UV. From 1pm rain
-   risk climbs fast, peaking at 100% around 5pm, UV 8.2 at 1pm. Walk Mochi before noon.
-📍 Nearby:
-- Pet-friendly weekend events roundup ([SG Pet Events](https://...))
-- Free weekend activities incl. pet fair ([SGLIFESTYLE.SG](https://...))
-📰 Today in Singapore:
-- Last trains extended past 1am on Christmas Eve ([Newswav](https://...))
-- Two new TEL/DTL stations open 26 Dec ([LTA](https://...))
-Tell me the topics you follow and I'll tailor this section for you.
-🧠 Used from memory: 1) home city: Singapore · 2) health: allergic to pollen
 
-`⚡ Nebius · deepseek-ai/DeepSeek-V4.1-Flash-1017-fast · 1809 ms · 158.1 tok/s · 2024 tokens`
+***Weather***
+Best window outdoors is early morning (6–10am) — dry, low UV. From 1pm rain risk climbs
+fast, peaking at 100% around 5pm, UV 8.2 at 1pm.
+
+***Mochi***
+- Hot pavement: back-of-hand test for 7 seconds before the walk; walk early or late.
+- Carry water and offer it often on a hot, humid day.
+
+***Nearby***
+- Free weekend activities incl. pet fair ([SGLIFESTYLE.SG](https://...))
+- Night cycling along the bay, leashed dogs welcome ([SG Pet Events](https://...))
+
+***Today in Singapore***
+- Two new TEL/DTL stations open 26 Dec ([LTA](https://...))
+- Christmas light-up along Orchard Road until 2 Jan ([Newswav](https://...))
+
+Tell me the topics you follow and I'll tailor this section for you.
+
+_Nebius · DeepSeek-V4.1-Flash-1017-fast · 1.8 s · 158 tok/s_
 ```
 
-The last line is a **real usage badge**, not decoration: model id, wall-clock latency,
-output tokens/sec and total tokens all come from the Nebius response for *that* reply.
+Every block is separated by a blank line and starts with its short bold label, so
+ASI:One renders sections instead of one run-on paragraph (@yzj5378). Generic transit
+news never becomes a "thing to do": a disruption that changes today gets one
+`Getting around: …` line inside Weather, and everything else is dropped (@lookli2023).
+Events whose dates have already ended are filtered before the model sees them. Pet tips
+are chosen in code from today's numbers (heat, UV, humidity, rain) — general care only,
+never medical advice.
+
+The last line is the **real usage badge**: it stays, but quiet and compact — Nebius, the
+short model name, wall-clock latency in seconds and output tokens/sec, all taken from the
+Nebius response for *that* reply. Total token counts stay in the logs and telemetry.
 
 ### What ASI:One adds to your message
 

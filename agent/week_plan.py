@@ -25,7 +25,8 @@ from datetime import date, timedelta
 from typing import Any
 
 import pipeline
-from freshness import NEARBY_FRESH_DAYS, filter_fresh
+import pet_tips
+from freshness import NEARBY_FRESH_DAYS, filter_fresh, split_nearby
 from llm_client import complete, format_badge
 from tools import fetch_week_weather, geocode_city, tavily_search
 
@@ -37,18 +38,24 @@ WEEK_PLAN_SYSTEM_PROMPT = (
     "optional saved pet/memory notes. HARD RULES:\n"
     "1. The FIRST line must be exactly the `HEADER` line supplied, verbatim (it "
     "starts with 'Remy'). Do not write another title.\n"
-    "2. Then write one line per day, exactly in this shape: "
-    "'🗓 Mon 15 Dec: 26–31°C, rain up to 60%, UV 8, best outdoors 07:00–09:00.' "
+    "2. READABILITY: every section is its own block, separated by ONE blank line, "
+    "and each block starts on its own line with its short bold label, copied "
+    "verbatim: '***Days***', '***Weekend***', and '***<pet name>***' (or "
+    "'***Pet***'). No emoji prefixes.\n"
+    "3. In the days block write one line per day, exactly in this shape: "
+    "'- Mon 15 Dec: 26–31°C, rain up to 60%, UV 8, best outdoors 07:00–09:00.' "
     "Use only the numbers and windows supplied. If a day has no good outdoor "
     "window, say 'indoor day' instead of inventing one.\n"
-    "3. Then a '🎪 Weekend:' section with 1–3 bullets from the supplied event "
-    "results. Every bullet ends with a markdown link copied from the same data "
+    "4. The weekend block has 1–3 bullets from the supplied event results, each "
+    "starting '- ' and ending with a markdown link copied from the same data "
     "line. If no current events were found, write one short line saying so.\n"
-    "4. If pet notes are supplied, add one '🐾 Pet:' line using them. Never give "
-    "medical or veterinary advice; say to ask a vet for health questions.\n"
-    "5. 180 words max. No preamble, no closing sales pitch, no badge line (added "
+    "5. If pet care tips are supplied, put 1–2 of them as '- ' bullets in the pet "
+    "block, plus the saved reminder note if one is given. General care only - "
+    "never medical or veterinary advice or diagnosis; for health questions say to "
+    "check with a vet.\n"
+    "6. 180 words max. No preamble, no closing sales pitch, no badge line (added "
     "by the code). Never invent events, links, times or temperatures.\n"
-    "6. Answer in the user's language."
+    "7. Answer in the user's language."
 )
 
 
@@ -185,7 +192,29 @@ def _day_line(day: dict[str, Any]) -> str:
         bits.append(f"best outdoors {day['window']}")
     else:
         bits.append("indoor day")
-    return f"🗓 {day['label']}: " + ", ".join(bits) + "."
+    return f"- {day['label']}: " + ", ".join(bits) + "."
+
+
+def _week_summary(days: list[dict[str, Any]]) -> dict[str, Any]:
+    """
+    Today's slice of the 7-day outlook, in the shape pet_tips expects: the hottest
+    day, the highest UV and any rain - enough for pavement/water/paw tips.
+    """
+    if not days:
+        return {"ok": False}
+    temps = [d.get("temp_max") for d in days if isinstance(d.get("temp_max"), (int, float))]
+    uvs = [d.get("uv") for d in days if isinstance(d.get("uv"), (int, float))]
+    rainy = [d for d in days if isinstance(d.get("rain"), (int, float)) and d["rain"] >= 60]
+    first = rainy[0] if rainy else {}
+    return {
+        "ok": True,
+        "max_temp": max(temps) if temps else None,
+        "peak_uv": max(uvs) if uvs else None,
+        "rain_start": "09:00" if first else "",
+        "rain_peak": first.get("rain") if first else 0,
+        "best_window": first.get("window") if first else None,
+        "hourly": [],
+    }
 
 
 def _event_lines(items: list[dict[str, Any]], limit: int = 3) -> list[str]:
@@ -211,11 +240,15 @@ def build_prompt(
     pet_line: str,
     pet_known: bool,
     memory_facts: list[str],
+    pet_tips: list[str] | None = None,
+    pet_name: str = "",
 ) -> str:
     parts = [
         f"HEADER (copy verbatim as line 1): {header}",
         f"Local date: {today.strftime('%a %d %b %Y')} (today)",
         f"City: {where}",
+        "SECTION LABELS (copy verbatim, each on its own line, one blank line "
+        "between blocks): ***Days*** | ***Weekend*** | pet block",
         "",
         "7-DAY OUTLOOK (Open-Meteo; use these numbers, do not invent):",
     ]
@@ -241,6 +274,12 @@ def build_prompt(
             "are pet-friendly only when venue rules allow it, and say to ask a vet "
             "for health questions. No medical or veterinary advice."
         )
+    if pet_tips:
+        parts.append(
+            "PET CARE TIPS (fixed wording from code, chosen from the outlook; use "
+            "1-2 as '- ' bullets, general care only, no diagnosis):"
+        )
+        parts += [f"- {tip}" for tip in pet_tips]
     if memory_facts:
         parts.append("MEMORY FACTS (already filtered):")
         parts += [f"- {fact}" for fact in memory_facts]
@@ -258,30 +297,34 @@ def build_template_plan(
     memory_lines: list[str],
     llm: dict[str, Any],
     degraded: bool = True,
+    pet_tips: list[str] | None = None,
+    pet_name: str = "",
 ) -> str:
-    lines = [header]
+    """Code-rendered week plan: one labelled block per section, blank line between."""
+    blocks = [header]
     if degraded:
-        lines.append("_(live model unavailable — built from live weather + search data)_")
-    for day in days:
-        lines.append(_day_line(day))
+        blocks.append("_(live model unavailable — built from live weather + search data)_")
+    blocks.append("\n".join(["***Days***"] + [_day_line(day) for day in days]))
     if events.get("ok") and events.get("items"):
-        lines.append("🎪 Weekend:")
-        lines += ["   " + line for line in _event_lines(events["items"])]
+        blocks.append("\n".join(["***Weekend***"] + _event_lines(events["items"])))
     elif events.get("ok"):
-        lines.append("🎪 Weekend: nothing current came up for this weekend.")
+        blocks.append("***Weekend***\nNothing current came up for this weekend.")
     else:
-        lines.append("🎪 Weekend: event search unavailable right now.")
-    if pet_line:
-        lines.append(f"🐾 Pet: {pet_line}.")
+        blocks.append("***Weekend***\nEvent search unavailable right now.")
+    pet_bits = [pet_line] if pet_line else []
+    pet_bits += [tip for tip in (pet_tips or []) if tip][:2]
+    if pet_bits:
+        label = f"***{pet_name}***" if pet_name else "***Pet***"
+        blocks.append("\n".join([label] + [f"- {bit}" for bit in pet_bits]))
     elif pet_known:
-        lines.append(
-            "🐾 Pet: your pet can join the outdoor windows above where venue rules "
-            "allow it; please ask a vet for any health question."
+        blocks.append(
+            "***Pet***\n- Your pet can join the outdoor windows above where venue "
+            "rules allow it; for health questions check with a vet."
         )
     if memory_lines:
         items = " · ".join(f"{i}) {f}" for i, f in enumerate(memory_lines[:8], 1))
-        lines.append(f"🧠 Used from memory: {items}")
-    return "\n".join(lines) + format_badge(llm)
+        blocks.append(f"***Used from memory***\n{items}")
+    return "\n\n".join(blocks) + format_badge(llm)
 
 
 def _repair_header(body: str, header: str) -> str:
@@ -365,6 +408,7 @@ async def generate(
     memory_lines: list[str] | None = None,
     pet_line: str = "",
     pet_known: bool = False,
+    pet_names: list[str] | None = None,
     platform_city: str = "",
     today: date | None = None,
 ) -> dict[str, Any]:
@@ -419,10 +463,21 @@ async def generate(
             time_range="week",
         ),
     )
-    events = filter_fresh(
-        events_raw, today=today, max_age_days=NEARBY_FRESH_DAYS, limit=3
+    nearby = split_nearby(
+        filter_fresh(events_raw, today=today, max_age_days=NEARBY_FRESH_DAYS, limit=6),
+        pet_needed=bool(pet_known),
+        limit=3,
     )
+    events = {"ok": nearby.get("ok", True), "items": nearby.get("items") or []}
     days = build_days(weather, today, count=7)
+    # Pet care tips from the outlook itself (chat brief does the same from today).
+    week_summary = _week_summary(days)
+    tips = pet_tips.tips_for(
+        week_summary,
+        dog=pet_tips.is_dog(*(pet_names or [])) or pet_tips.is_dog(*(memory_facts or [])),
+        cat=pet_tips.is_cat(*(memory_facts or [])),
+    )
+    pet_name = (pet_names or [""])[0] if pet_names else ""
 
     country = (place.get("country") or "").strip()
     where = city_name
@@ -447,6 +502,8 @@ async def generate(
         pet_line=pet_line,
         pet_known=pet_known,
         memory_facts=memory_facts,
+        pet_tips=tips,
+        pet_name=pet_name,
     )
     llm = await complete(
         [{"role": "user", "content": prompt}],
@@ -458,11 +515,13 @@ async def generate(
 
     if llm.get("ok"):
         body = _repair_header(llm["text"], header)
-        if pet_line and "🐾" not in body:
-            body = body.rstrip() + f"\n🐾 Pet: {pet_line}."
-        if shown_memory and "🧠" not in body:
+        body = pipeline._relabel_sections(body, {}, city_name, pet_name=pet_name)
+        body = pipeline._blank_line_sections(body)
+        if pet_line or tips:
+            body = pipeline._append_pet_block(body, [pet_line] + tips, pet_name)
+        if shown_memory:
             items = " · ".join(f"{i}) {f}" for i, f in enumerate(shown_memory[:8], 1))
-            body = body.rstrip() + f"\n🧠 Used from memory: {items}"
+            body = body.rstrip() + f"\n\n***Used from memory***\n{items}"
         reply = body.rstrip() + format_badge(llm)
         degraded = False
     else:
@@ -475,6 +534,8 @@ async def generate(
             memory_lines=shown_memory,
             llm=llm,
             degraded=True,
+            pet_tips=tips,
+            pet_name=pet_name,
         )
         degraded = True
 
@@ -520,6 +581,7 @@ async def generate_for_user(
         memory_lines=ctx["memory_lines"],
         pet_line=ctx["pet_line"],
         pet_known=ctx["pet_known"],
+        pet_names=ctx["pet_names"],
         platform_city=platform_city,
         today=today,
     )

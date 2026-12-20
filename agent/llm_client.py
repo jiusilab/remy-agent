@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import time
 from typing import Any
 
@@ -208,19 +209,39 @@ async def complete(
     )
 
 
+def short_model_name(model: str) -> str:
+    """
+    The model name as one short, readable token: 'deepseek-ai/DeepSeek-V4.1-Flash-1017-fast'
+    -> 'DeepSeek-V4.1-Flash-1017-fast' (provider prefix and a trailing date stamp
+    dropped). The full id still goes into the request, the logs and the return dict,
+    so the real model is never hidden - only shortened for the visible footer.
+    """
+    clean = (model or "").strip()
+    if not clean:
+        return "model"
+    name = clean.split("/")[-1]
+    name = re.sub(r"[-_.](?:20\d{6}|20\d{2}-\d{2}-\d{2})$", "", name)
+    return name or clean
+
+
 def format_badge(result: dict[str, Any] | None, *, fallback_note: str = "") -> str:
     """
-    Real-numbers badge, TASK.md #6, as ONE small footer line at the very end:
-        ⚡ Nebius · <model> · <latency> ms · <tok/s> tok/s · <total> tokens
-    Falls back to 'fallback' wording when no LLM response backed the reply.
+    Real-numbers badge (TASK.md #6) as ONE quiet, compact last line:
+
+        _Nebius · <short model> · 1.9 s · 42 tok/s_
+
+    All numbers come from the real Nebius response for that reply: latency in
+    seconds (one decimal) and output tokens/sec. Total token counts stay in the
+    logs / the returned ``llm`` dict for telemetry, not on the visible line.
+    When no LLM response backed the reply it reads 'fallback' instead.
     """
     if not result or not result.get("ok"):
         model = (result or {}).get("model") or "unconfigured"
-        return f"\n\n`⚡ Nebius · {model} · fallback · no live model response`"
-    badge = (
-        f"⚡ Nebius · {result['model']} · {result['latency_ms']} ms · "
-        f"{result['tok_per_s']} tok/s · {result['total_tokens']} tokens"
-    )
+        return f"\n\n_Nebius · {short_model_name(model)} · fallback · no live model response_"
+    latency_ms = int(result.get("latency_ms") or 0)
+    seconds = max(0.1, latency_ms / 1000.0)
+    tok_per_s = float(result.get("tok_per_s") or 0.0)
+    badge = f"Nebius · {short_model_name(result.get('model') or '')} · {seconds:.1f} s · {tok_per_s:.0f} tok/s"
     if fallback_note:
         badge += f" · {fallback_note}"
-    return f"\n\n`{badge}`"
+    return f"\n\n_{badge}_"

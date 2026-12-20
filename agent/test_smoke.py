@@ -43,6 +43,7 @@ import llm_client
 import memory
 import payments
 import pipeline
+import pet_tips
 import week_plan
 
 SENDER = "agent1qsmoketestuser0001"
@@ -58,9 +59,9 @@ def fake_llm_ok(prompt_text: str = "", **_: object) -> dict:
         "error": "",
         "text": (
             "Remy · Daily brief for Singapore, Sat 13 Dec\n"
-            "🌤 Weather: dry until 14:00, then 90% rain; 33C peak, UV 8 at 13:00.\n"
-            "📍 Nearby:\n- Christmas market ([example.com](https://example.com/market))\n"
-            "📰 Your topics:\n- Cost of open models fell ([example.com](https://example.com/llm))\n"
+            "***Weather***\nDry until 14:00, then 90% rain; 33C peak, UV 8 at 13:00.\n"
+            "***Nearby***\n- Christmas market ([example.com](https://example.com/market))\n"
+            "***Your topics***\n- Cost of open models fell ([example.com](https://example.com/llm))\n"
         ),
         "model": "test-model",
         "latency_ms": 1200,
@@ -279,12 +280,13 @@ class ReplyShapeTests(RemyTestBase):
         reply = asyncio.run(self._ask("I'm in Singapore, what's up today?"))
         first = reply.splitlines()[0]
         self.assertTrue(first.startswith("Remy"), first)
-        # Badge: ONE footer line, model · ms · tok/s · tokens, from the fake usage.
-        self.assertIn("test-model · 1200 ms · 208.3 tok/s · 1750 tokens", reply)
-        self.assertEqual(reply.rstrip().splitlines()[-1].strip("`").split("·")[0].strip(),
-                         "⚡ Nebius")
-        self.assertIn("🌤 Weather:", reply)
-        self.assertIn("📍 Nearby:", reply)
+        # v2 badge: ONE quiet italic footer line with real numbers, seconds in one
+        # decimal, token counts kept out of the visible line (telemetry only).
+        self.assertIn("_Nebius · test-model · 1.2 s · 208 tok/s_", reply)
+        self.assertNotIn("tokens", reply)
+        self.assertNotIn("⚡", reply)
+        self.assertIn("***Weather***", reply)
+        self.assertIn("***Nearby***", reply)
         self.assertIn("https://example.com/market", reply)
 
     def test_brief_hits_external_tools(self) -> None:
@@ -330,7 +332,8 @@ class SampleBriefTests(RemyTestBase):
         reply = asyncio.run(self._ask("你是谁"))
         self.assertTrue(reply.startswith("Remy"))
         self.assertIn("sample", reply.lower())
-        self.assertIn("Why it's personal", reply)
+        # v2: the personalisation is shown as the memory block, not a prose line.
+        self.assertIn("***Used from memory***", reply)
         self.assertIn("Singapore", reply)
         self.assertIn("pollen", reply)
         # No fake links, and the how-to-start line is last-but-one before the
@@ -578,7 +581,7 @@ class ChatTests(RemyTestBase):
         self.assertNotIn("which city", reply.lower())
         self.assertNotIn("I need a city first", reply.lower())
         self.assertIn(pipeline.CHAT_SAMPLE_HINT, reply)
-        self.assertIn("test-model · 1200 ms · 208.3 tok/s · 1750 tokens", reply)
+        self.assertIn("_Nebius · test-model · 1.2 s · 208 tok/s_", reply)
 
     def test_chat_repairs_missing_header_and_clips_long_body(self) -> None:
         long_text = "Here is a very long thought. " + ("more words " * 120)
@@ -634,7 +637,7 @@ class ChatTests(RemyTestBase):
         self.assertIn("https://example.com/market", reply)
         self.assertTrue(reply.startswith("Remy"))
         # The link must sit above the real badge.
-        self.assertIn("⚡ Nebius", reply.strip().splitlines()[-1])
+        self.assertTrue(reply.strip().splitlines()[-1].startswith("_Nebius · "))
 
     def test_stored_interest_and_whats_new_runs_tavily(self) -> None:
         uid = self.store.uid_for(SENDER)
@@ -918,7 +921,7 @@ class MemoryTests(RemyTestBase):
         self.store.upsert_fact(uid, kind="allergy_health", subject="pollen",
                                value="allergic to pollen")
         reply = asyncio.run(self._ask("what should I watch out for today?"))
-        self.assertIn("🧠 Used from memory:", reply)
+        self.assertIn("***Used from memory***", reply)
         self.assertRegex(reply, r"1\) .*")
 
     def test_plan_expires_day_after(self) -> None:
@@ -1176,7 +1179,7 @@ class FreshnessTests(unittest.TestCase):
         }
         body = (
             "Remy · Daily brief for Singapore, Sun 13 Dec\n"
-            "📍 Nearby:\n"
+            "***Nearby***\n"
             "- Christmas Market at the Bay\n"
             "- Sakura festival in July\n"
         )
@@ -1190,7 +1193,7 @@ class TopicsLabelTests(RemyTestBase):
 
     def test_no_interests_uses_today_in_city_and_invites_topics(self) -> None:
         reply = asyncio.run(self._ask("I'm in Singapore, brief me", llm=fake_llm_timeout))
-        self.assertIn("📰 Today in Singapore:", reply)
+        self.assertIn("***Today in Singapore***", reply)
         self.assertNotIn("Your topics", reply)
         self.assertIn("topics you follow", reply.lower())
 
@@ -1226,7 +1229,7 @@ class TopicsLabelTests(RemyTestBase):
     def test_llm_label_is_overridden_when_no_interests(self) -> None:
         reply = asyncio.run(self._ask("I'm in Singapore, brief me"))  # LLM says "Your topics:"
         self.assertNotIn("Your topics", reply)
-        self.assertIn("📰 Today in Singapore:", reply)
+        self.assertIn("***Today in Singapore***", reply)
         self.assertIn("topics you follow", reply.lower())
 
     def test_saved_interest_keeps_your_topics_label(self) -> None:
@@ -1234,8 +1237,8 @@ class TopicsLabelTests(RemyTestBase):
         self.store.upsert_fact(uid, kind="home_city", subject="home_city", value="Singapore")
         self.store.upsert_fact(uid, kind="interest", subject="f1", value="F1 racing")
         reply = asyncio.run(self._ask("brief me", llm=fake_llm_timeout))
-        self.assertIn("📰 Your topics:", reply)
-        self.assertNotIn("📰 Today in", reply)
+        self.assertIn("***Your topics***", reply)
+        self.assertNotIn("Today in", reply)
         self.assertNotIn("topics you follow", reply.lower())
 
     def test_interest_query_is_used_for_news(self) -> None:
@@ -1260,7 +1263,7 @@ class TopicsLabelTests(RemyTestBase):
         }
         prompt = pipeline.build_brief_user_prompt(
             "brief me", data, city="Singapore", today=date(2026, 12, 13))
-        self.assertIn("📰 Today in Singapore:", prompt)
+        self.assertIn("***Today in Singapore***", prompt)
         self.assertIn("Skip crime, disease", prompt)
         self.assertIn("topics you follow", prompt)
 
@@ -1362,7 +1365,7 @@ class CityPriorityTests(RemyTestBase):
         # The soft line sits at the end, just above the badge.
         lines = [ln for ln in reply.strip().splitlines() if ln.strip()]
         self.assertIn("ASI:One location", lines[-2])
-        self.assertIn("⚡ Nebius", lines[-1])
+        self.assertIn("_Nebius · ", lines[-1])
         # Never memory: no home_city, no current_city, nothing from platform,
         # and no inferred location guess either.
         uid = self.store.uid_for(SENDER)
@@ -1468,10 +1471,11 @@ class CityPriorityTests(RemyTestBase):
         self.store.upsert_fact(uid, kind="interest", subject="f1", value="F1 racing")
         reply = ask_sync(self, "what should I watch out for today?")
         lines = [ln for ln in reply.strip().splitlines() if ln.strip()]
-        self.assertIn("🧠 Used from memory:", lines[-2])
+        # v2: own small block directly above the badge, one compact line.
+        self.assertEqual(lines[-3], "***Used from memory***")
         self.assertIn("1) home city: Singapore", lines[-2])
         self.assertIn("2) interest: F1 racing", lines[-2])
-        self.assertIn("⚡ Nebius · ", lines[-1])
+        self.assertTrue(lines[-1].startswith("_Nebius · "))
 
 
 async def _run(queue, spy):
@@ -1507,7 +1511,7 @@ class WeekPlanTriggerTests(RemyTestBase):
     def test_free_brief_has_no_payment_prompt(self) -> None:
         reply = asyncio.run(self._ask("I'm in Singapore, what's up today?"))
         self.assertTrue(reply.startswith("Remy"))
-        self.assertIn("🌤 Weather:", reply)
+        self.assertIn("***Weather***", reply)
         self.assertNotIn("Remy Plus", reply)
         self.assertNotIn("testnet FET", reply)
         self.assertNotIn("RequestPayment", reply)
@@ -1854,11 +1858,13 @@ class WeekPlanGeneratorTests(unittest.TestCase):
             )
         reply = result["reply"]
         self.assertTrue(reply.startswith("Remy Plus"))
-        self.assertEqual(reply.count("🗓"), 7)
+        # v2: ***Days*** block with one "- <day>:" line per day.
+        self.assertIn("***Days***", reply)
+        self.assertEqual(reply.count(": 26.0–31.0°C"), 7)
         self.assertIn("best outdoors 07:00–09:00", reply)
-        self.assertIn("🎪 Weekend:", reply)
+        self.assertIn("***Weekend***", reply)
         self.assertIn("https://example.com/market", reply)
-        self.assertIn("🐾 Pet: Mochi", reply)
+        self.assertIn("Mochi: deworming due in 2 days", reply)
         self.assertIn("fallback", reply)
         self.assertLess(result["elapsed_ms"], 20000)
 
@@ -1928,6 +1934,302 @@ class IntentTests(unittest.TestCase):
     def test_pet_name_extraction(self) -> None:
         self.assertEqual(intent.find_pet_names("my corgi Mochi is tired"), ["Mochi"])
         self.assertEqual(intent.find_pet_names("my dog is tired"), [])
+
+
+class V2ReadabilityTests(unittest.TestCase):
+    """v2 @yzj5378: blank line between blocks, short bold labels, "- " bullets."""
+
+    BODY = (
+        "Remy · Daily brief for Singapore, Sat 13 Dec\n"
+        "***Weather***\n"
+        "28-32C, rain after 2pm.\n"
+        "***Nearby***\n"
+        "- Pet fair at the Bay\n"
+        "- Night cycling\n"
+        "***Today***\n"
+        "Tell me your interests."
+    )
+
+    def test_blocks_are_blank_line_separated_with_short_labels(self) -> None:
+        data = {"nearby": {"ok": True, "items": []}, "topics": {"ok": False, "items": []},
+                "topic_mode": "local"}
+        fixed = pipeline._blank_line_sections(
+            pipeline._relabel_sections(self.BODY, data, "Singapore"))
+        # every section label on its own line, exactly one blank line before it
+        for label in ("Weather", "Nearby", "Today in Singapore"):
+            self.assertIn(f"\n\n***{label}***\n", fixed)
+        self.assertNotIn("\n\n\n", fixed, "never more than one blank line")
+        # bullets stay "- " inside their block so ASI:One renders a list
+        self.assertIn("\n- Pet fair at the Bay", fixed)
+        self.assertIn("\n- Night cycling", fixed)
+
+    def test_template_brief_uses_the_same_block_layout(self) -> None:
+        data = {
+            "place": {"ok": True, "name": "Singapore"},
+            "weather": {"ok": False},
+            "nearby": {"ok": True, "items": [
+                {"title": "Pet fair at the Bay", "url": "https://example.com/market"}]},
+            "topics": {"ok": False, "items": []},
+            "topic_mode": "local",
+        }
+        body = pipeline.build_template_brief(
+            city="Singapore", today=date(2026, 12, 13), data=data)
+        self.assertIn("\n\n***Nearby***\n", body)
+        self.assertIn("\n- Pet fair at the Bay", body)
+        self.assertNotIn("\n\n\n", body)
+
+    def test_llm_reply_is_reflowed_into_the_block_layout(self) -> None:
+        data = {"nearby": {"ok": True, "items": [1]}, "topics": {"ok": False, "items": []},
+                "topic_mode": "local"}
+        body = pipeline._blank_line_sections(pipeline._relabel_sections(
+            "Remy · x\nWeather\n28C\nNearby\n- A\n- B\nYour topics\nc",
+            data, "Singapore"))
+        self.assertIn("\n\n***Weather***\n28C", body)
+        self.assertIn("\n\n***Nearby***\n- A\n- B", body)
+        self.assertIn("***Today in Singapore***", body)
+
+
+class V2FooterTests(unittest.TestCase):
+    """v2 both reviewers: the footer must stay, but quiet, short and token-free."""
+
+    def _result(self, **over: object) -> dict:
+        base = {
+            "ok": True,
+            "model": "deepseek-ai/DeepSeek-V4.1-Flash-1017-fast",
+            "latency_ms": 1912,
+            "tok_per_s": 42.4,
+            "total_tokens": 1750,
+            "completion_tokens": 81,
+        }
+        base.update(over)
+        return base
+
+    def test_one_quiet_italic_line_with_model_latency_and_tok_per_s(self) -> None:
+        badge = llm_client.format_badge(self._result())
+        self.assertEqual(
+            badge, "\n\n_Nebius · DeepSeek-V4.1-Flash-1017-fast · 1.9 s · 42 tok/s_")
+        lines = [ln for ln in badge.strip("\n").splitlines() if ln]
+        self.assertEqual(len(lines), 1, "the footer is one line, not a block")
+        self.assertTrue(lines[0].startswith("_") and lines[0].endswith("_"))
+        # token counts stay out of the visible line (they go to the logs)
+        self.assertNotIn("1750", badge)
+        self.assertNotIn("tokens", badge)
+
+    def test_provider_prefix_and_date_stamp_are_shortened(self) -> None:
+        self.assertEqual(
+            llm_client.short_model_name("nebyius/DeepSeek-V4.1-Flash-20260117"),
+            "DeepSeek-V4.1-Flash")
+        self.assertEqual(llm_client.short_model_name("Qwen3-235B"), "Qwen3-235B")
+        self.assertEqual(llm_client.short_model_name(""), "model")
+
+    def test_fallback_footer_stays_honest(self) -> None:
+        badge = llm_client.format_badge({"ok": False, "model": "test-model"})
+        self.assertIn("fallback", badge)
+        self.assertNotIn(" tok/s", badge)
+
+    def test_live_reply_keeps_the_footer_last(self) -> None:
+        class Live(RemyTestBase):
+            pass
+
+        # the reply shape is covered in ReplyShapeTests; here only the ordering
+        reply = "Remy · x\n\n**Weather**\n28C" + llm_client.format_badge(self._result())
+        last = [ln for ln in reply.splitlines() if ln.strip()][-1]
+        self.assertTrue(last.startswith("_Nebius · "))
+        self.assertTrue(last.endswith("_"))
+
+
+class V2PetTipTests(unittest.TestCase):
+    """v2 @yzj5378: weather-linked pet tips chosen in code, care only, no vet advice."""
+
+    HOT = {"ok": True, "max_temp": 33.0, "peak_uv": 9.0,
+           "hourly": [{"temp_c": 33.0, "humidity": 85}]}
+    CALM = {"ok": True, "max_temp": 26.0, "peak_uv": 2.0,
+            "hourly": [{"temp_c": 26.0, "humidity": 60}]}
+    WET = {"ok": True, "max_temp": 27.0, "peak_uv": 2.0, "rain_start": "14:00",
+           "rain_peak": 90, "hourly": [{"temp_c": 27.0, "humidity": 70}]}
+
+    def test_hot_pavement_and_water_on_a_hot_humid_day(self) -> None:
+        tips = pet_tips.dog_tips(self.HOT)
+        self.assertTrue(any("pavement" in t for t in tips))
+        self.assertTrue(any("water" in t for t in tips))
+
+    def test_wet_day_mentions_paws(self) -> None:
+        self.assertTrue(any("paw" in t for t in pet_tips.dog_tips(self.WET)))
+
+    def test_calm_day_is_mild_not_alarmist(self) -> None:
+        tips = pet_tips.dog_tips(self.CALM)
+        self.assertTrue(tips)
+        self.assertFalse(any("pavement" in t for t in tips))
+
+    def test_no_weather_data_still_gives_general_care(self) -> None:
+        self.assertTrue(pet_tips.dog_tips({"ok": False}))
+
+    def test_tips_never_give_medical_or_vet_advice(self) -> None:
+        banned = ("diagnos", "medicat", "antibiotic", "dose", "treatment",
+                  "prescription", "give them", "should see a vet now")
+        for summary in (self.HOT, self.CALM, self.WET, {"ok": False}):
+            for tip in pet_tips.dog_tips(summary) + pet_tips.cat_tips(summary):
+                lowered = tip.lower()
+                for word in banned:
+                    self.assertNotIn(word, lowered, tip)
+
+    def test_symptoms_send_the_user_to_a_vet(self) -> None:
+        self.assertIn("check with a vet", pet_tips.TIPS["mild"].lower())
+
+    def test_cats_get_at_most_one_generic_line(self) -> None:
+        self.assertLessEqual(len(pet_tips.cat_tips(self.HOT)), 1)
+
+    def test_pet_block_is_filled_in_place_and_never_duplicated(self) -> None:
+        # The model often writes the pet label itself, sometimes with no bullets.
+        empty = pipeline._append_pet_block(
+            "Remy · x\n\n***Mochi***\n\n***Nearby***\n- a", ["Hot pavement tip."], "Mochi")
+        self.assertEqual(empty.count("***Mochi***"), 1)
+        self.assertIn("***Mochi***\n- Hot pavement tip.\n", empty)
+        filled = pipeline._append_pet_block(
+            "Remy · x\n\n***Mochi***\n- due: walk\n\n***Nearby***\n- a",
+            ["Hot pavement tip."], "Mochi")
+        self.assertEqual(filled.count("***Mochi***"), 1)
+        self.assertIn("- due: walk", filled)
+        self.assertIn("- Hot pavement tip.", filled)
+        added = pipeline._append_pet_block("Remy · x\n\n***Nearby***\n- a", ["Tip."], "Mochi")
+        self.assertIn("\n\n***Mochi***\n- Tip.", added)
+
+    def test_pet_kind_detection(self) -> None:
+        self.assertTrue(pet_tips.is_dog("my corgi Mochi"))
+        self.assertFalse(pet_tips.is_dog("my cat Momo"))
+        self.assertTrue(pet_tips.is_cat("Momo the cat"))
+        self.assertEqual(pet_tips.tips_for(self.HOT, dog=False, cat=False), [])
+
+    def test_brief_shows_pet_tips_for_a_dog_only(self) -> None:
+        weather = {"ok": True, "summary": dict(self.HOT),
+                   "hours": [], "timezone": "Asia/Singapore", "latency_ms": 1}
+        data = {
+            "place": {"ok": True, "name": "Singapore"},
+            "weather": weather,
+            "nearby": {"ok": True, "items": []},
+            "topics": {"ok": False, "items": []},
+            "topic_mode": "local",
+        }
+        tips = pet_tips.tips_for(self.HOT, dog=True)
+        with_dog = pipeline.build_template_brief(
+            city="Singapore", today=date(2026, 12, 13), data=data,
+            pet_name="Mochi", pet_tips=tips)
+        without = pipeline.build_template_brief(
+            city="Singapore", today=date(2026, 12, 13), data=data)
+        self.assertIn("Mochi", with_dog)
+        self.assertIn("pavement", with_dog)
+        self.assertNotIn("Mochi", without)
+        self.assertNotIn("pavement", without)
+
+
+class V2FreshnessTests(unittest.TestCase):
+    """v2 @lookli2023: an ended date range means the item is stale."""
+
+    TODAY = date(2026, 12, 20)
+
+    def test_range_end_reads_every_common_form(self) -> None:
+        cases = {
+            "Christmas market 20-24 Dec": date(2026, 12, 24),
+            "Pet fair 6-13 Dec 2026": date(2026, 12, 13),
+            "Festival 25 Nov to 3 Dec": date(2026, 12, 3),
+            "Runs until 13 December": date(2026, 12, 13),
+            "Dec 6-13 pet fair": date(2026, 12, 13),
+            "Christmas lights until 2 Jan": date(2027, 1, 2),
+            "New Year 28 Dec - 3 Jan": date(2027, 1, 3),
+        }
+        for text, expected in cases.items():
+            self.assertEqual(freshness.range_end(text, today=self.TODAY), expected, text)
+
+    def test_a_word_ending_in_a_month_name_is_not_a_month(self) -> None:
+        # "market" ends in "mar" but is not March.
+        self.assertEqual(freshness._month_first_ranges("Christmas market 20-24 Dec"), [])
+        self.assertEqual(
+            freshness.range_end("Christmas market 20-24 Dec", today=self.TODAY),
+            date(2026, 12, 24))
+
+    def test_ended_ranges_are_stale_and_future_ones_are_not(self) -> None:
+        self.assertTrue(freshness.is_stale(
+            {"title": "Pet fair 6-13 Dec"}, today=self.TODAY))
+        self.assertFalse(freshness.is_stale(
+            {"title": "Christmas market 20-24 Dec"}, today=self.TODAY))
+        self.assertFalse(freshness.is_stale(
+            {"title": "Christmas lights until 2 Jan"}, today=self.TODAY))
+
+    def test_ended_wording_is_stale(self) -> None:
+        for title in ("The night market has ended", "Lantern parade wrapped up"):
+            self.assertTrue(freshness.is_stale({"title": title}, today=self.TODAY), title)
+
+    def test_city_today_uses_the_user_city_timezone(self) -> None:
+        from datetime import UTC, datetime
+
+        # 2026-12-20 17:30 UTC is already 21 Dec in Singapore.
+        now = datetime(2026, 12, 20, 17, 30, tzinfo=UTC)
+        self.assertEqual(freshness.city_today("Singapore", now=now), date(2026, 12, 21))
+        self.assertEqual(freshness.city_today("Nowhere", now=now), date(2026, 12, 20))
+
+
+class V2RelevanceTests(unittest.TestCase):
+    """v2 @lookli2023: generic transit/news out of Nearby."""
+
+    def test_kinds(self) -> None:
+        self.assertEqual(
+            freshness.relevance({"title": "Pet fair at the Bay"}), "event")
+        self.assertEqual(
+            freshness.relevance({"title": "MRT service disruption till 10pm today"}),
+            "alert")
+        self.assertEqual(
+            freshness.relevance({"title": "MRT fare hike from next month"}), "junk")
+        self.assertEqual(
+            freshness.relevance({"title": "Budget 2027: what it means"}), "junk")
+        self.assertEqual(
+            freshness.relevance({"title": "Man arrested after robbery"}), "junk")
+
+    def test_split_nearby_keeps_at_most_one_alert_and_counts_junk(self) -> None:
+        block = {"ok": True, "items": [
+            {"title": "Night cycling along the bay"},
+            {"title": "MRT disruption until 9pm today"},
+            {"title": "Bus service 12 diverted tonight"},
+            {"title": "Election results"},
+            {"title": "Christmas market 20-24 Dec"},
+        ]}
+        out = freshness.split_nearby(block)
+        titles = [item["title"] for item in out["items"]]
+        self.assertIn("Night cycling along the bay", titles)
+        self.assertIn("Christmas market 20-24 Dec", titles)
+        self.assertNotIn("Election results", titles)
+        self.assertEqual(len(out["alerts"]), 1)
+        self.assertEqual(out["dropped_junk"], 1)
+
+    def test_pet_items_come_first_when_the_user_has_a_dog(self) -> None:
+        block = {"ok": True, "items": [
+            {"title": "Art exhibition at the museum"},
+            {"title": "Pet-friendly dog run at Bishan"},
+        ]}
+        out = freshness.split_nearby(block, pet_needed=True)
+        self.assertEqual(out["items"][0]["title"], "Pet-friendly dog run at Bishan")
+
+    def test_transit_goes_to_one_getting_around_line_not_nearby(self) -> None:
+        block = {"ok": True, "items": [
+            {"title": "Night cycling along the bay", "url": "https://example.com/cycle"},
+            {"title": "MRT disruption until 9pm today",
+             "url": "https://example.com/mrt"},
+        ]}
+        data = {
+            "place": {"ok": True, "name": "Singapore"},
+            "weather": {"ok": False},
+            "nearby": block,
+            "topics": {"ok": False, "items": []},
+            "topic_mode": "local",
+        }
+        collected = freshness.split_nearby(data["nearby"])
+        data["nearby"] = collected
+        body = pipeline.build_template_brief(
+            city="Singapore", today=date(2026, 12, 13), data=data)
+        self.assertIn("Getting around", body)
+        self.assertEqual(body.count("MRT"), 1, "one line, not a list")
+        nearby_block = body.split("***Nearby***")[1]
+        self.assertNotIn("MRT", nearby_block, "an alert is never also a Nearby item")
+        self.assertIn("Night cycling along the bay", body)
 
 
 class HeaderGuardTests(unittest.TestCase):

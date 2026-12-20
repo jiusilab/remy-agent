@@ -1,7 +1,65 @@
 # STATUS
 
-**Last updated:** 2026-12-17 · pi (auto-coder) — fix4: chat naturally without a city;
-infer location and confirm once before saving
+**Last updated:** 2026-12-20 · pi (auto-coder) — v2 peer review: readable blocks, quiet
+footer, weather-linked pet tips, stricter freshness, transit news out of Nearby
+
+## v2 · Two peer reviews (@yzj5378 readability + dog tips + footer noise · @lookli2023 stale events + relevance + footer noise) — DONE (local commit only, not pushed)
+
+Both reviewers hit the same two nerves: the brief reads as one wall of text, and the last
+line is a loud `⚡ … 2024 tokens` bill. @lookli2023 also caught a stale event and transit
+news sitting under "Nearby". All of it is fixed in code, not by asking the model nicely.
+
+| # | feedback | what changed | where |
+|---|---|---|---|
+| 1 | one run-on paragraph, emoji headings | every block is now separated by **one blank line** and starts with its short label (`***Weather***`, `***Nearby***`, `***Mochi***`, `***Today in Singapore***`); bullets stay `- ` inside their block. Structure is reflowed in code (`_relabel_sections` + `_blank_line_sections`) whatever the model outputs, so it survives ASI:One's markdown renderer | `agent/pipeline.py` |
+| 2 | footer is noisy | kept, but one quiet italic line: `_Nebius · DeepSeek-V4.1-Flash-1017-fast · 1.9 s · 176 tok/s_` — Nebius, short model name, latency in seconds (1 decimal), output tok/s. Token counts leave the user-facing line and stay in logs/telemetry. No live model → `fallback` form | `agent/llm_client.py` |
+| 3 | pet tips were generic | tips are **chosen in code from today's numbers** (max temp ≥ 30 °C or UV ≥ 6 → hot-pavement test; hot/humid ≥ 80 % → carry water; rain after dawn → paw check; otherwise one mild line). The model never invents them. General care only — no diagnosis/dosage/vet advice; anything symptom-like says "check with a vet". Cats/other pets get at most one generic line | `agent/pet_tips.py` (new) |
+| 4 | stale events still slip through | items whose **date range has ended** are dropped before the model sees them: `20-24 Dec`, `6-13 Dec 2026`, `25 Nov to 3 Dec`, `Dec 6-13`, `until 13 December`, `28 Dec - 3 Jan` (cross-year); plus finished wording ("has ended", "wrapped up"). Today is read in the **user's city timezone** when we know it | `agent/freshness.py` |
+| 5 | transit/news squatting in Nearby | `relevance()` sorts results into *event* / *alert* / *junk*: generic transit, fare hikes, politics, crime and disease news are dropped; a disruption that changes **today** becomes exactly one `Getting around: …` line inside Weather and is removed from Nearby | `agent/freshness.py`, `agent/pipeline.py` |
+| 6 | no tests | **26 new tests** (readability, footer, pet tips, freshness ranges, relevance) | `agent/test_smoke.py` |
+
+### Verification this session
+
+| check | result |
+|---|---|
+| `agent/test_smoke.py` | **137/137 pass**, offline, ~2 s (was 111) |
+| live brief, Singapore + corgi Mochi (`scripts/try_local.py`) | **5.4 s** end to end (ceiling 20 s): weather window, 2 Nearby links, `***Mochi***` = hot-pavement + after-rain paw check, topics, memory line, footer `_Nebius · DeepSeek-V4.1-Flash-1017-fast · 1.9 s · 176 tok/s_` |
+| slower live run, same prompt | 6.9 s end to end, footer 2.3 s / 123 tok/s — still well inside the SLA |
+| memory privacy, `remy.service`, `/opt/remy/shipmas-starter`, `agent/.env` | untouched |
+
+### Bugs found and fixed while verifying live
+
+- **"market" is not March.** `_RE_MONTH_FIRST_RANGE` matched the `mar` inside
+  "Christmas market 20-24 Dec", so the item was read as a March 2027 event. A month name
+  now has to be a whole word (nothing but space/dot after it). Regression test added.
+- **`_closest_year` picked the wrong year.** An unqualified month is now read as the date
+  nearest today: "until 2 Jan" in December means *next* January. Added `day` to the
+  signature and covered `28 Dec - 3 Jan`, `until 2 Jan`, `February 3-10`.
+- **The pet block could render as an empty heading, or twice.** When the model wrote
+  `***Mochi***` with no bullets under it, the tips were appended as a *second* Mochi
+  block. The block is now filled in place and never duplicated.
+- **A pet's name does not name a species.** `is_dog("Mochi")` is false, so a user who
+  said "my corgi Mochi" got no tips. The user's own words and remembered facts are now
+  part of the check — that is what the live 5.4 s run above confirms.
+- **`Getting around` was lost when the forecast failed.** A transit alert that changes
+  today now renders even without weather data, and never appears in Nearby as well.
+
+### Design notes worth a reviewer's eye
+
+- **Code owns the layout, not the prompt.** The system prompt asks for blank lines and
+  short labels; `_relabel_sections` / `_blank_line_sections` enforce them afterwards. A
+  model that ignores the instructions still produces a readable brief.
+- **The footer stays.** The Nebius power-up is a real model with real numbers, so the
+  footer is the proof — it is short and quiet, not removed. Token counts still go to
+  telemetry and the logs.
+- **Freshness only fires on an explicit range.** An undated "things to do this week"
+  link is kept; a range that clearly ended is dropped. `range_end` is deliberately
+  narrow so it never guesses.
+- **Alerts are capped at one line.** Two transit disruptions do not become a list; the
+  first one wins. Events are still capped at 3 in the template and 4 in the prompt.
+
+---
+
 
 ## fix4 · Chat naturally without a city; infer location, confirm once — DONE (local commit only, not pushed)
 

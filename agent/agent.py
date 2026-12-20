@@ -133,10 +133,11 @@ def build_sla_fallback(*, elapsed_ms: int, reason: str, city: str = "") -> str:
     if reason == "timeout":
         body = (
             "My live lookup ran past the reply deadline, so here is what I can still "
-            "tell you:\n"
-            "🌤 Weather: check your local forecast for the next 3 hours — an agent "
-            "reply is never a substitute for the warning on your weather app.\n"
-            "📍 Nearby: I could not finish the event search in time.\n"
+            "tell you.\n\n"
+            "***Weather***\nCheck your local forecast for the next 3 hours — an "
+            "agent reply is never a substitute for the warning on your weather "
+            "app.\n\n"
+            "***Nearby***\nI could not finish the event search in time.\n\n"
             "Send it again in a moment; a second try usually lands inside the window."
         )
     else:

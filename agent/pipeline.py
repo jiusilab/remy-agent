@@ -28,8 +28,11 @@ from freshness import (
     NEARBY_TIME_RANGE,
     TOPIC_FRESH_DAYS,
     TOPIC_TIME_RANGE,
+    city_today,
     filter_fresh,
+    split_nearby,
 )
+import pet_tips
 from inbound import Inbound, log_inbound, parse_inbound
 from intent import (
     INTENT_BRIEF,
@@ -54,32 +57,45 @@ BRIEF_SYSTEM_PROMPT = (
     "Write a short markdown brief. HARD RULES:\n"
     "1. The FIRST line must be exactly the `HEADER` line supplied in the input, "
     "verbatim (it starts with 'Remy'). Do not write any other title.\n"
-    "2. Then write ONLY these three sections, each label on its own line, skipping a "
-    "section whose data says 'unavailable' or 'none current': '🌤 Weather:', "
-    "'📍 Nearby:', and the topics label given as `TOPICS SECTION LABEL` (copy it "
-    "verbatim; it is either '📰 Your topics:' or '📰 Today in <City>:'). Do NOT write a "
-    "memory section - the code appends it.\n"
-    "3. Weather: one or two lines. Name the best window to be outside and what to watch "
-    "out for (rain hours, heat, UV, wind).\n"
-    "4. Nearby and topics: 2 bullets each (3 max). EVERY bullet MUST end with a "
-    "markdown link, like '- Short title ([source](https://...))'. The URL is copied "
-    "EXACTLY from the SAME data line as the title. Keep titles under 10 words. Never "
-    "mix one item's title with another item's URL. A bullet without a link is a bug.\n"
-    "5. Never invent facts, links, prices, times or place names. Only use what is in the "
-    "data. Do not add an event that is not in NEARBY RESULTS.\n"
+    "2. READABILITY: every section is its own block, separated from the next one by "
+    "ONE blank line. Each block starts on its own line with its short bold label, "
+    "copying the given labels verbatim: '***Weather***', '***Nearby***' (or "
+    "'***Getting around***' when only a transit alert is given - then no Nearby "
+    "block), '***Mochi***' (the pet's name) or '***Pet***', and the "
+    "`TOPICS SECTION LABEL`, which is either '***Your topics***' or "
+    "'***Today in <City>***'. Do NOT use the 🌤 📍 📰 🐾 emoji prefixes. Do not write "
+    "a memory block or a badge line - the code appends those.\n"
+    "3. Weather: one short sentence. Name the best window to be outside and what to "
+    "watch out for (rain hours, heat, UV, wind).\n"
+    "4. Nearby and the topics block: 2 bullets each (3 max), each bullet starting "
+    "with '- ' on its own line and ending with a markdown link, like "
+    "'- Short title ([source](https://...))'. The URL is copied EXACTLY from the "
+    "SAME data line as the title. Keep titles under 10 words. Never mix one item's "
+    "title with another item's URL. A bullet without a link is a bug.\n"
+    "5. Never invent facts, links, prices, times or place names. Only use what is in "
+    "the data. Do not add an event that is not in NEARBY RESULTS, and never turn a "
+    "transit or policy news item into an event.\n"
     "6. FRESHNESS: today's date is given above. Drop any item whose title, snippet or "
-    "url is clearly dated in the past (an earlier month or year, 'last year', a past "
-    "edition). Never present an old event as upcoming. If a section has no current item "
+    "url is clearly in the past - an earlier month or year, 'last year', a past "
+    "edition, or a date range that has already ended (e.g. '6-13 Dec' when today is "
+    "20 Dec). Never present an old event as upcoming. If a block has no current item "
     "left, write exactly one short line saying so (e.g. 'Nothing current nearby this "
     "week.') instead of listing old items.\n"
-    "7. If the label is '📰 Today in <City>:', the user has no saved topics: pick light, "
-    "useful local items (transport, weather alerts, events, notable openings) and skip "
-    "crime and disease counts. End that section with the one-line invitation supplied "
-    "in the input.\n"
-    "8. No medical, mental-health, or veterinary advice. If symptoms come up, say to "
-    "contact a vet or doctor.\n"
-    "9. Max 120 words. No preamble, no closing offer, no badge line (added by the code).\n"
-    "10. Answer in the user's language."
+    "7. If the topics label is '***Today in <City>***', the user has no saved topics: "
+    "pick light, useful local items (things to do, openings, weather alerts) and skip "
+    "crime, disease counts and generic transit news. End that block with the one-line "
+    "invitation supplied in the input.\n"
+    "8. If a TRANSIT ALERT line is supplied, put it inside the Weather block as one "
+    "single short sentence starting 'Getting around: '. It is not an event and never "
+    "gets a bullet in Nearby."
+    "\n"
+    "9. PET CARE: when a 'PET CARE TIPS (fixed wording)' block is supplied, add 1-2 "
+    "of those bullets to the pet block, worded as general care. No medical, "
+    "mental-health, or veterinary advice; if symptoms come up, say to check with a "
+    "vet.\n"
+    "10. Max 130 words. No preamble, no closing offer, no badge line (added by the "
+    "code).\n"
+    "11. Answer in the user's language."
 )
 
 CHAT_SYSTEM_PROMPT = (
@@ -133,10 +149,17 @@ def _max_tokens() -> int:
 # Data collection
 # --------------------------------------------------------------------------
 def topics_label(topic_mode: str, city: str) -> str:
-    """'📰 Your topics:' only with saved interests; otherwise '📰 Today in <City>:'."""
+    """
+    The topics block label. '***Your topics***' only with saved interests;
+    otherwise '***Today in <City>***'.
+
+    v2 (peer review @yzj5378): short bold labels on their own line, one block per
+    section separated by a blank line, instead of the old emoji-prefixed lines that
+    ran together in ASI:One's markdown.
+    """
     if topic_mode == "topics":
-        return "📰 Your topics:"
-    return f"📰 Today in {city}:"
+        return "***Your topics***"
+    return f"***Today in {city}***"
 
 
 TOPICS_INVITE = (
@@ -204,8 +227,10 @@ async def _collect(
     weather, nearby_raw, topic_raw = await asyncio.gather(
         weather_task, nearby_task, topics_task
     )
-    nearby = filter_fresh(
-        nearby_raw, today=today, max_age_days=NEARBY_FRESH_DAYS, limit=4
+    nearby = split_nearby(
+        filter_fresh(nearby_raw, today=today, max_age_days=NEARBY_FRESH_DAYS, limit=7),
+        pet_needed=bool(pet_known or pet_names),
+        limit=4,
     )
     topic_res = filter_fresh(
         topic_raw,
@@ -215,6 +240,8 @@ async def _collect(
     )
     # Never show the same link under both Nearby and Topics.
     seen_urls = {i.get("url") for i in nearby.get("items") or []}
+    # A transit alert shown as one line must not repeat as a "topic" bullet either.
+    seen_urls |= {i.get("url") for i in nearby.get("alerts") or []}
     topic_res["items"] = [
         i for i in topic_res.get("items") or [] if i.get("url") not in seen_urls
     ]
@@ -298,12 +325,15 @@ def build_brief_user_prompt(
     *,
     city: str,
     today: date,
+    pet_name: str = "",
+    pet_tips: list[str] | None = None,
 ) -> str:
     place = data.get("place") or {}
     weather = data.get("weather") or {}
     nearby = data.get("nearby") or {}
     topics = data.get("topics") or {}
     topic_mode = data.get("topic_mode") or ("topics" if topics.get("items") else "local")
+    alerts = nearby.get("alerts") or (data.get("transit") or {}).get("alerts") or []
 
     city_label = place.get("name") or city
     country = (place.get("country") or "").strip()
@@ -318,15 +348,20 @@ def build_brief_user_prompt(
         f"Local date: {today.strftime('%a %d %b %Y')} (today)",
         f"City: {where}",
         f"TOPICS SECTION LABEL (copy verbatim): {label}",
+        "SECTION LABELS (copy verbatim, each on its own line, one blank line "
+        "between blocks): ***Weather*** | ***Nearby*** | ***Getting around*** "
+        "(only when a transit alert is supplied) | " + label + " | pet block = "
+        + (f"***{pet_name}***" if pet_name else "***Pet***"),
     ]
     if topic_mode == "local":
         parts.append(
-            "The user has NO saved topics. This section is local news for today, not "
-            "their interests. Prefer light, useful items: transport/MRT disruptions, "
-            "weather alerts, festivals and events, notable new openings. Skip crime, "
-            "disease/outbreak counts, politics and anything alarming unless it changes "
-            "their plans today. After the bullets, add one short line inviting them to "
-            f"say which topics they follow: {TOPICS_INVITE}"
+            "The user has NO saved topics. This block is local news for today, not "
+            "their interests. Prefer light, useful items: things to do, festivals and "
+            "events, notable new openings, weather alerts. Skip crime, disease/outbreak "
+            "counts, politics and generic transit/policy news (that only belongs in one "
+            "'Getting around: ...' sentence in Weather, and only when it changes today). "
+            "After the bullets, add one short line inviting them to say which topics "
+            f"they follow: {TOPICS_INVITE}"
         )
     else:
         parts.append(
@@ -358,6 +393,23 @@ def build_brief_user_prompt(
             "say in one short line that nothing current came up, do not list old events.",
             "",
         ]
+
+    if alerts:
+        item = alerts[0]
+        parts += [
+            "TRANSIT ALERT (affects today - ONE short 'Getting around: ...' sentence in "
+            f"the Weather block, never an event bullet): - {item.get('title')} | "
+            f"{item.get('snippet') or ''}",
+            "",
+        ]
+
+    if pet_tips:
+        parts.append(
+            "PET CARE TIPS (fixed wording from code, chosen from today's weather; use "
+            "1-2 of them in the pet block, general care only, no diagnosis, no dosage):"
+        )
+        parts += [f"- {tip}" for tip in pet_tips]
+        parts.append("")
 
     if topics.get("ok") and topics.get("items"):
         parts.append(
@@ -392,10 +444,20 @@ def build_template_brief(
     memory_facts: list[str] | None = None,
     pet_line: str = "",
     degraded: bool = False,
+    pet_name: str = "",
+    pet_tips: list[str] | None = None,
 ) -> str:
-    lines = [f"Remy · Daily brief for {city}, {today.strftime('%a %d %b')}"]
+    """
+    Code-rendered brief (no LLM).
+
+    v2 layout (peer review @yzj5378): every block is separated by ONE blank line and
+    starts with its short bold label - no emoji-prefixed sections running together.
+    The separation is blank lines, not a single newline, so it survives ASI:One's
+    markdown renderer.
+    """
+    blocks: list[str] = [f"Remy · Daily brief for {city}, {today.strftime('%a %d %b')}"]
     if degraded:
-        lines.append("_(live model unavailable — this brief is rendered from raw tool data)_")
+        blocks.append("_(live model unavailable — this brief is rendered from raw tool data)_")
 
     weather = data.get("weather") or {}
     summary = summarise_weather(weather, today)
@@ -411,46 +473,70 @@ def build_template_brief(
             bits.append(f"UV peak {summary['peak_uv']}")
         if summary.get("max_wind") is not None:
             bits.append(f"wind up to {summary['max_wind']} km/h")
-        lines.append("🌤 Weather: " + ", ".join(bits) + ".")
+        weather_block = ["***Weather***", " ".join(bits) + "."]
         if summary.get("best_window"):
-            lines.append(f"   Best outdoor window: {summary['best_window']}.")
+            weather_block.append(f"Best outdoor window: {summary['best_window']}.")
+        alerts = (data.get("nearby") or {}).get("alerts") or []
+        if alerts:
+            # @lookli2023: transit news that changes today = one line, not an event.
+            weather_block.append(f"Getting around: {_short(alerts[0].get('title') or '', 80)}.")
+        blocks.append("\n".join(weather_block))
     else:
-        lines.append("🌤 Weather: forecast unavailable right now.")
+        weather_block = ["***Weather***", "Forecast unavailable right now."]
+        alerts = (data.get("nearby") or {}).get("alerts") or []
+        if alerts:
+            # The forecast is missing but the disruption still changes today.
+            weather_block.append(f"Getting around: {_short(alerts[0].get('title') or '', 80)}.")
+        blocks.append("\n".join(weather_block))
 
     nearby = data.get("nearby") or {}
-    if nearby.get("ok") and nearby.get("items"):
-        lines.append("📍 Nearby:")
-        for item in nearby["items"][:3]:
-            lines.append(f"   • {_short(item['title'])} — [{_host(item['url'])}]({item['url']})")
+    # A transit alert already got its one "Getting around" line: keep it out of
+    # Nearby so the same disruption is never both an alert and a thing to do.
+    alert_titles = {str(a.get("title") or "") for a in nearby.get("alerts") or []}
+    nearby_items = [
+        item for item in nearby.get("items") or [] if str(item.get("title") or "") not in alert_titles
+    ]
+    if nearby.get("ok") and nearby_items:
+        lines = ["***Nearby***"]
+        for item in nearby_items[:3]:
+            lines.append(f"- {_short(item['title'])} ([{_host(item['url'])}]({item['url']}))")
+        blocks.append("\n".join(lines))
     elif nearby.get("ok"):
-        lines.append("📍 Nearby: nothing current nearby this week.")
+        blocks.append("***Nearby***\nNothing current nearby this week.")
     else:
-        lines.append("📍 Nearby: search unavailable right now.")
+        blocks.append("***Nearby***\nSearch unavailable right now.")
 
     topics = data.get("topics") or {}
     topic_mode = data.get("topic_mode") or ("topics" if topics.get("items") else "local")
     label = topics_label(topic_mode, city)
     if topics.get("ok") and topics.get("items"):
-        lines.append(label)
+        lines = [label]
         for item in topics["items"][:3 if topic_mode == "topics" else 4]:
-            lines.append(f"   • {_short(item['title'])} — [{_host(item['url'])}]({item['url']})")
+            lines.append(f"- {_short(item['title'])} ([{_host(item['url'])}]({item['url']}))")
+        if topic_mode == "local":
+            lines.append(f"_{TOPICS_INVITE}_")
+        blocks.append("\n".join(lines))
     elif topics.get("ok"):
         empty = TOPICS_EMPTY_TOPICS if topic_mode == "topics" else TOPICS_EMPTY_LOCAL
-        lines.append(f"{label} {empty}")
+        block = [label, empty]
+        if topic_mode == "local":
+            # Hark's feedback #2: no saved interests -> say so and invite topics.
+            block.append(f"_{TOPICS_INVITE}_")
+        blocks.append("\n".join(block))
     else:
-        lines.append(f"{label} search unavailable right now.")
-    if topic_mode == "local":
-        # Hark's feedback #2: no saved interests -> say so and invite topics.
-        lines.append(f"   _{TOPICS_INVITE}_")
+        blocks.append(f"{label}\nSearch unavailable right now.")
 
-    if pet_line:
-        lines.append(f"🐾 Pet: {pet_line}")
+    pet_bits = [pet_line] if pet_line else []
+    pet_bits += [tip for tip in (pet_tips or []) if tip][:2]
+    if pet_bits:
+        pet_label = f"***{pet_name}***" if pet_name else "***Pet***"
+        blocks.append("\n".join([pet_label] + [f"- {bit}" for bit in pet_bits]))
 
     if memory_facts:
         items = " · ".join(f"{i}) {f}" for i, f in enumerate(memory_facts[:8], 1))
-        lines.append(f"🧠 Used from memory: {items}")
+        blocks.append(f"***Used from memory***\n{items}")
 
-    return "\n".join(lines)
+    return "\n\n".join(blocks)
 
 
 def _host(url: str) -> str:
@@ -471,24 +557,38 @@ SAMPLE_BRIEF_TRY = (
 
 
 def sample_brief() -> str:
-    """Clearly labelled example brief for help/intro and brand-new users."""
-    text = (
-        "Remy · here's what a brief looks like (sample)\n"
+    """
+    Clearly labelled example brief for help/intro and brand-new users.
+
+    v2 layout (peer review @yzj5378): one block per section, blank line between
+    blocks, short bold label on its own line - the same shape as a live brief.
+    """
+    blocks = [
+        "Remy · here's what a brief looks like (sample)",
         "Sample user: Singapore · corgi Mochi · Saturday hike at MacRitchie · "
-        "follows AI news · pollen allergy\n"
-        "🌤 Weather to watch: afternoon showers from ~2pm — go early for Saturday's "
-        "hike; hot midday for Mochi's walk, check the pavement first.\n"
-        "📍 Nearby (example): a weekend market with a pet-friendly lawn; a night "
-        "walk along the water.\n"
-        "📰 Your topics (example): AI news — open-model tooling keeps getting cheaper.\n"
-        "🐾 Mochi (example): heartworm dose due in 3 days — reminder only, no vet advice.\n"
-        "Why it's personal: I remembered Singapore, Mochi, your Saturday hike and "
-        "pollen allergy from earlier chats.\n"
-        "(Sample only — ask me for today and I'll fetch live weather, events and news.)\n"
-        + SAMPLE_BRIEF_TRY + "\n"
-        "Remember / forget anything you tell me · pets opt-in · no medical or vet advice."
-    )
-    return text
+        "follows AI news · pollen allergy",
+        "***Weather***\n"
+        "27–33°C, afternoon showers from ~2pm, UV 8 at midday. Best outdoors early "
+        "morning — go before the rain for Saturday's hike.",
+        # No links in the sample: every real bullet carries its source link, and a
+        # made-up URL would either leak or look fake.
+        "***Nearby***\n"
+        "- Weekend market with a pet-friendly lawn (each real item carries its "
+        "source link)\n"
+        "- Night walk along the water",
+        "***Your topics***\n"
+        "- AI news: open-model tooling keeps getting cheaper",
+        "***Mochi***\n"
+        "- Heartworm dose due in 3 days — reminder only, no vet advice.\n"
+        "- Hot pavement: back-of-hand test for 7 seconds first; walk early or late "
+        "when the ground is cooler.",
+        "***Used from memory***\n"
+        "1) Singapore · 2) corgi Mochi · 3) Saturday hike · 4) pollen allergy",
+        "(Sample only — ask me for today and I'll fetch live weather, events and news.)",
+        SAMPLE_BRIEF_TRY,
+        "Remember / forget anything you tell me · pets opt-in · no medical or vet advice.",
+    ]
+    return "\n\n".join(blocks)
 
 
 def help_text() -> str:
@@ -1007,7 +1107,7 @@ def _insert_before_badge(reply: str, line: str) -> str:
         return line
     lines = text.split("\n")
     last = lines[-1].strip()
-    if last.startswith("`") and "Nebius" in last:
+    if ("Nebius" in last and (last.startswith("`") or last.startswith("_"))):
         return "\n".join(lines[:-1]) + f"\n{line}\n" + lines[-1]
     return text + f"\n{line}"
 
@@ -1082,7 +1182,24 @@ async def handle_brief(
             "reason": "geocode_failed",
         }
 
-    prompt = build_brief_user_prompt(user_text, data, city=city_name, today=today)
+    # Pet care tips (peer review @yzj5378): chosen in code from today's numbers, so
+    # they always fit the weather; the model only words 1-2 of them, general care.
+    summary = summarise_weather(data.get("weather") or {}, today)
+    # The pet's name alone ("Mochi") says nothing about the species, so the user's
+    # own words and the remembered facts are part of the check ("my corgi Mochi").
+    said = (user_text, *(pet_names or []), *(memory_facts or []))
+    dog = pet_tips.is_dog(*said)
+    tips = pet_tips.tips_for(summary, dog=dog, cat=pet_tips.is_cat(*said))
+    pet_name = (pet_names or [""])[0] if pet_names else ""
+
+    prompt = build_brief_user_prompt(
+        user_text,
+        data,
+        city=city_name,
+        today=today,
+        pet_name=pet_name,
+        pet_tips=tips,
+    )
     if memory_facts:
         prompt += "\n\nMEMORY FACTS (already filtered, may inform advice):\n" + "\n".join(
             f"- {f}" for f in memory_facts
@@ -1105,12 +1222,15 @@ async def handle_brief(
     if llm.get("ok"):
         body = _drop_partial_tail(llm["text"], llm.get("truncated"))
         body = _restore_links(body, data)
-        body = _force_topics_label(body, data)
+        body = _relabel_sections(body, data, city_name, pet_name=pet_name)
         body = _ensure_topics_invite(body, data)
         body = _repair_header(body, city_name, today)
-        if pet_line:
-            body = _append_pet_line(body, pet_line)
-        if shown_memory and "🧠" not in body:
+        body = _blank_line_sections(body)
+        pet_bits = [pet_line] if pet_line else []
+        pet_bits += tips
+        if pet_bits:
+            body = _append_pet_block(body, pet_bits, pet_name)
+        if shown_memory and "Used from memory" not in body:
             body = _append_memory_line(body, shown_memory)
         body = _append_platform_notice(body, platform_note)
         reply = body + format_badge(llm)
@@ -1123,6 +1243,8 @@ async def handle_brief(
             memory_facts=shown_memory,
             pet_line=pet_line,
             degraded=True,
+            pet_name=pet_name,
+            pet_tips=tips,
         )
         body = _append_platform_notice(body, platform_note)
         reply = body + format_badge(llm)
@@ -1210,26 +1332,116 @@ def _restore_links(body: str, data: dict[str, Any]) -> str:
     return "\n".join(out)
 
 
-def _force_topics_label(body: str, data: dict[str, Any]) -> str:
+# v2 (peer review @yzj5378): short bold section labels, one block per section,
+# separated by a blank line so the separation survives ASI:One's markdown.
+SECTION_CODES = {
+    "weather": "***Weather***",
+    "nearby": "***Nearby***",
+    "topics": None,  # computed: ***Your topics*** or ***Today in <City>***
+    "pet": "***Pet***",
+    "memory": "***Used from memory***",
+}
+# Where the old briefs put those things: label text, emoji prefix, or bare title.
+_SECTION_MATCHERS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"^\s*(?:[*_#]*\s*)?(?:🌤|⛅|🌦)?\s*weather\b[:*_]*", re.IGNORECASE), "weather"),
+    (re.compile(r"^\s*(?:[*_#]*\s*)?(?:📍)?\s*nearby\b[:*_]*", re.IGNORECASE), "nearby"),
+    (re.compile(r"^\s*(?:[*_#]*\s*)?(?:📰)?\s*(?:your topics|today in|today)\b[:*_]*", re.IGNORECASE), "topics"),
+    (re.compile(r"^\s*(?:[*_#]*\s*)?(?:🐾)?\s*(?:pet|pets)\b[:*_]*", re.IGNORECASE), "pet"),
+    (re.compile(r"^\s*(?:[*_#]*\s*)?(?:🧠)?\s*used from memory\b[:*_]*", re.IGNORECASE), "memory"),
+)
+_BULLET_START = re.compile(r"^\s*(?:[-*•]\s+|\d+[.)]\s+|_[^_]+_$)")
+
+
+def _section_code(line: str) -> str:
+    """Which section a line is (a label), '' when it is content."""
+    for pattern, code in _SECTION_MATCHERS:
+        if pattern.match(line):
+            return code
+    return ""
+
+
+def _is_bulletish(line: str) -> bool:
+    return bool(_BULLET_START.match(line))
+
+
+def _relabel_sections(
+    body: str,
+    data: dict[str, Any],
+    city: str,
+    *,
+    pet_name: str = "",
+) -> str:
     """
-    Hark's feedback #2: '📰 Your topics:' may only appear when interests exist.
-    Whatever label the model wrote, the code puts the correct one on that line.
+    Put the canonical short label on every section heading, whatever the model wrote.
+
+    Also enforces Hark's feedback #2 in code: the topics block may only be called
+    "Your topics" when the user has saved interests, otherwise "Today in <City>".
     """
     topics = data.get("topics") or {}
     topic_mode = data.get("topic_mode") or ("topics" if topics.get("items") else "local")
-    if topic_mode == "topics":
-        return body
-    place = data.get("place") or {}
-    city = place.get("name") or ""
-    label = topics_label(topic_mode, city)
-    out = []
+    thresholds = {
+        "weather": SECTION_CODES["weather"],
+        "nearby": SECTION_CODES["nearby"],
+        "topics": topics_label(topic_mode, city),
+        "pet": f"***{pet_name}***" if pet_name else SECTION_CODES["pet"],
+        "memory": SECTION_CODES["memory"],
+    }
+    out: list[str] = []
+    seen: set[str] = set()
     for line in (body or "").split("\n"):
-        stripped = line.strip()
-        if "📰" in stripped and not stripped.startswith(("- ", "•")):
-            out.append(label)
+        code = _section_code(line)
+        if not code and line.strip() and _is_bulletish(line) is False:
+            # A bold/plain heading line such as "Weather to watch" without the colon.
+            stripped = line.strip().strip("*_#").strip()
+            code = ""
+            if stripped and len(stripped) <= 32 and re.match(
+                r"^(?:weather|nearby|getting around|your topics|today in |pet|pets|used from memory)",
+                stripped,
+                re.IGNORECASE,
+            ):
+                code = _section_code(stripped + ":")
+        if code and code in thresholds:
+            if code in seen:
+                continue  # duplicate heading (e.g. the model repeated the block label)
+            seen.add(code)
+            out.append(thresholds[code])
             continue
         out.append(line)
     return "\n".join(out)
+
+
+def _blank_line_sections(body: str) -> str:
+    """
+    One block per section, blank line between blocks (@yzj5378 readability).
+
+    A section label directly followed by its content starts a new block; existing
+    blank lines are preserved but never doubled. Bullets stay inside their block.
+    """
+    lines = [ln.rstrip() for ln in (body or "").split("\n")]
+    out: list[str] = []
+    pending_blank = False
+    for line in lines:
+        if not line.strip():
+            pending_blank = bool(out)
+            continue
+        code = _section_code(line)
+        if out and (pending_blank or code):
+            out.append("")
+        out.append(line)
+        pending_blank = False
+    return "\n".join(_squeeze(out))
+
+
+def _squeeze(lines: list[str]) -> list[str]:
+    """Collapse runs of blank lines to one and strip leading/trailing blanks."""
+    out: list[str] = []
+    for line in lines:
+        if not line.strip() and (not out or not out[-1].strip()):
+            continue
+        out.append(line)
+    while out and not out[-1].strip():
+        out.pop()
+    return out
 
 
 def _ensure_topics_invite(body: str, data: dict[str, Any]) -> str:
@@ -1245,7 +1457,19 @@ def _ensure_topics_invite(body: str, data: dict[str, Any]) -> str:
     lowered = text.lower()
     if "topics you follow" in lowered or "topics to follow" in lowered:
         return text
-    return text.rstrip() + f"\n_{TOPICS_INVITE}_"
+    # Insert at the end of the topics block, before the pet/memory blocks.
+    lines = text.split("\n")
+    out: list[str] = []
+    inserted = False
+    for index, line in enumerate(lines):
+        code = _section_code(line)
+        if code in ("pet", "memory") and not inserted:
+            out.append(f"_{TOPICS_INVITE}_")
+            inserted = True
+        out.append(line)
+    if not inserted:
+        out.append(f"_{TOPICS_INVITE}_")
+    return "\n".join(out)
 
 
 def _repair_header(body: str, city: str, today: date) -> str:
@@ -1264,10 +1488,54 @@ def _repair_header(body: str, city: str, today: date) -> str:
     return header + "\n\n" + text
 
 
-def _append_pet_line(body: str, pet_line: str) -> str:
-    if "🐾" in body:
+def _append_pet_block(body: str, bits: list[str], pet_name: str = "") -> str:
+    """
+    The pet block: due-soon reminders from memory + 1-2 weather-linked care tips
+    (@yzj5378), as its own labelled block with blank lines around it.
+    """
+    bits = [b for b in bits if b]
+    if not bits:
         return body
-    return body.rstrip() + f"\n🐾 Pet: {pet_line}"
+    label = _section_code_of_pet(body, pet_name)
+    block = label + "\n" + "\n".join(f"- {bit}" for bit in bits)
+    text = (body or "").rstrip()
+    lines = text.split("\n")
+    pet_label = f"***{pet_name}***" if pet_name else ""
+    pet_at = next(
+        (
+            i
+            for i, line in enumerate(lines)
+            if _section_code(line) == "pet" or (pet_label and line.strip() == pet_label)
+        ),
+        None,
+    )
+    if pet_at is None:
+        return text + "\n\n" + block
+    # The model already wrote a pet label: put our bullets right under it, and
+    # drop the label when the model left it without any bullets of its own.
+    after = lines[pet_at + 1:]
+    has_bullets = bool(after) and _is_bulletish(after[0])
+    if not has_bullets:
+        # An empty label would render as a heading with nothing under it.
+        lines[pet_at] = label
+    bullets = [f"- {bit}" for bit in bits]
+    merged = lines[: pet_at + 1] + bullets + after
+    out: list[str] = []
+    seen_pet = False
+    for line in merged:
+        is_pet = _section_code(line) == "pet" or (pet_label and line.strip() == pet_label)
+        if is_pet and seen_pet:
+            continue  # never two pet blocks
+        seen_pet = seen_pet or is_pet
+        out.append(line)
+    return "\n".join(out)
+
+
+def _section_code_of_pet(body: str, pet_name: str) -> str:
+    for line in (body or "").split("\n"):
+        if _section_code(line) == "pet":
+            return line.strip()
+    return f"***{pet_name}***" if pet_name else SECTION_CODES["pet"]
 
 
 def _memory_lines_for_brief(
@@ -1288,14 +1556,16 @@ def _memory_lines_for_brief(
 
 def _append_memory_line(body: str, memory_lines: list[str]) -> str:
     """
-    TASK fix #6: the memory list is ONE compact line, directly above the badge:
-        🧠 Used from memory: 1) home city: Singapore · 2) interest: F1
+    TASK fix #6 + v2: the memory list is ONE compact line in its own small block,
+    directly above the badge:
+        ***Used from memory***
+        1) home city: Singapore · 2) interest: F1
     Numbers are kept so `forget <n>` still lines up with what the user sees.
     """
     if not memory_lines:
         return body
     items = " · ".join(f"{i}) {f}" for i, f in enumerate(memory_lines[:8], 1))
-    return body.rstrip() + f"\n🧠 Used from memory: {items}"
+    return body.rstrip() + f"\n\n{SECTION_CODES['memory']}\n{items}"
 
 
 def _append_platform_notice(body: str, note: str) -> str:
@@ -1307,7 +1577,7 @@ def _append_platform_notice(body: str, note: str) -> str:
         return body
     if "ASI:One location" in body:
         return body
-    return body.rstrip() + f"\n_{note}_"
+    return body.rstrip() + f"\n\n_{note}_"
 
 
 # --------------------------------------------------------------------------
